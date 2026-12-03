@@ -43,7 +43,7 @@ use settings::{PrReviewChecklistContent, Settings as _, SettingsStore};
 
 use crate::{
     AgentComment, DismissReason, Dismissal, PromptInput, Verdict, agent_config_paths,
-    parse_agent_comments, parse_verdicts, review_agent, review_prompt, verify_prompt,
+    parse_agent_review, parse_verdicts, review_agent, review_prompt, verify_prompt,
 };
 use crate::{
     Answer, AutoCheck, AutoInputs, AutoResult, ChecklistItem, ChecklistSource, LocalRun,
@@ -400,6 +400,9 @@ pub struct ReviewItem {
     /// Findings the agent's check couldn't confirm, with its reason, until the next pre-review.
     dropped_findings: Vec<(AgentComment, String)>,
     dropped_open: bool,
+    /// The pre-review's verdict, the one thing and its questions; shown here, never posted.
+    agent_summary: Option<crate::agent_review::AgentSummary>,
+    summary_open: bool,
     _agent_review_task: Task<()>,
     workspace: Option<WeakEntity<Workspace>>,
     suggestion_notes: HashMap<String, SharedString>,
@@ -2369,6 +2372,8 @@ impl ReviewItem {
             agent_review_note: None,
             dropped_findings: Vec::new(),
             dropped_open: false,
+            agent_summary: None,
+            summary_open: true,
             _agent_review_task: Task::ready(()),
             workspace: None,
             suggestion_notes: HashMap::new(),
@@ -3667,6 +3672,7 @@ impl ReviewItem {
         let reply = agent.review(workspace.clone(), prompt, work_dir.clone(), window, cx);
         self.agent_reviewing = true;
         self.dropped_findings.clear();
+        self.agent_summary = None;
         self.set_agent_note(
             "The agent is reviewing; follow it in the agent panel.".into(),
             Color::Muted,
@@ -3675,12 +3681,19 @@ impl ReviewItem {
         let number = self.detail.summary.key.number;
         let title = self.detail.summary.title.clone();
         self._agent_review_task = cx.spawn_in(window, async move |this, cx| {
-            let findings = reply.await.and_then(|reply| parse_agent_comments(&reply));
-            let findings: Vec<AgentComment> = match findings {
-                Ok(findings) => findings
-                    .into_iter()
-                    .filter(|finding| finding.wanted_at(thoroughness))
-                    .collect(),
+            let review = reply.await.and_then(|reply| parse_agent_review(&reply));
+            let findings: Vec<AgentComment> = match review {
+                Ok((summary, findings)) => {
+                    this.update(cx, |this, cx| {
+                        this.agent_summary = summary;
+                        cx.notify();
+                    })
+                    .log_err();
+                    findings
+                        .into_iter()
+                        .filter(|finding| finding.wanted_at(thoroughness))
+                        .collect()
+                }
                 Err(error) => {
                     this.update(cx, |this, cx| {
                         this.agent_reviewing = false;
@@ -3693,11 +3706,11 @@ impl ReviewItem {
             if findings.is_empty() {
                 this.update(cx, |this, cx| {
                     this.agent_reviewing = false;
-                    this.set_agent_note(
-                        "The agent found nothing to comment on.".into(),
-                        Color::Muted,
-                        cx,
+                    let note = format!(
+                        "{}The agent found nothing to comment on.",
+                        this.verdict_lead()
                     );
+                    this.set_agent_note(note.into(), Color::Muted, cx);
                 })
                 .log_err();
                 return;
@@ -3795,7 +3808,88 @@ impl ReviewItem {
         if added {
             self.show_comments(cx);
         }
+        let note = format!("{}{note}", self.verdict_lead());
         self.set_agent_note(note.into(), color, cx);
+    }
+
+    /// "Rework: why. " ahead of the pre-review's note, when the agent gave a verdict.
+    fn verdict_lead(&self) -> String {
+        let Some(summary) = &self.agent_summary else {
+            return String::new();
+        };
+        let Some(verdict) = summary
+            .verdict
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return String::new();
+        };
+        let mut chars = verdict.chars();
+        let verdict: String = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        match summary
+            .why
+            .as_deref()
+            .map(str::trim)
+            .filter(|why| !why.is_empty())
+        {
+            Some(why) => format!("{verdict}: {why} "),
+            None => format!("{verdict}. "),
+        }
+    }
+
+    /// The agent's verdict, the one thing and its questions, folded open in the map.
+    fn render_agent_summary(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let summary = self.agent_summary.as_ref()?;
+        let verdict = summary
+            .verdict
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let one_thing = summary
+            .one_thing
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        if verdict.is_none() && one_thing.is_none() && summary.questions.is_empty() {
+            return None;
+        }
+        let title = match verdict {
+            Some(verdict) => format!("Agent's verdict: {verdict}"),
+            None => "Agent's summary".to_string(),
+        };
+        let section = v_flex()
+            .debug_selector(|| "photon-review-agent-summary".into())
+            .pb_2()
+            .gap_1()
+            .child(self.render_fold_line(
+                "photon-review-agent-summary-fold",
+                self.summary_open,
+                title,
+                |this| &mut this.summary_open,
+                cx,
+            ));
+        if !self.summary_open {
+            return Some(section.into_any_element());
+        }
+        Some(
+            section
+                .children(one_thing.map(|text| Label::new(text.to_string()).size(LabelSize::Small)))
+                .when(!summary.questions.is_empty(), |this| {
+                    this.child(
+                        Label::new("Questions that would change the verdict")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .children(summary.questions.iter().map(|question| {
+                        Label::new(format!("• {}", question.trim())).size(LabelSize::Small)
+                    }))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Deletes an agent draft and remembers why, so later pre-reviews of the repository don't
@@ -7497,6 +7591,7 @@ impl ReviewItem {
             .child(div().children(self.render_checklist(cx)));
         map = map.children(self.render_feedback(cx));
         map = map.children(self.render_outdated_drafts(cx));
+        map = map.children(self.render_agent_summary(cx));
         map = map.children(self.render_dropped_findings(cx));
         map = map.children(self.render_unplaced_threads(cx));
         let comments = self.detail.comment_count;
@@ -12379,6 +12474,36 @@ fn verify_password(user: &str, password: &str) -> bool {
             assert!(note.starts_with("Couldn't check the findings"), "{note}");
             assert_eq!(*color, Color::Warning);
         });
+    }
+
+    #[gpui::test]
+    async fn the_agents_verdict_and_the_one_thing_show_in_photon(cx: &mut TestAppContext) {
+        let (item, mut cx, _) = open_with_drafts(cx, Vec::new()).await;
+        install_agent_replies(
+            vec![
+                Ok("```json\n{\"verdict\": \"rework\", \"why\": \"The audit runs after the check.\", \"the_one_thing\": \"A failed login is never audited.\", \"questions\": [\"Must every attempt be audited?\"], \"findings\": [{\"path\": \"src/login.rs\", \"line\": 3, \"severity\": \"must fix\", \"category\": \"security\", \"evidence\": \"audit is on line 3\", \"failure\": \"a failed login leaves no record\", \"body\": \"Audit before the check?\"}]}\n```".into()),
+                Ok("```json\n[{\"finding\": 1, \"verdict\": \"keep\"}]\n```".into()),
+            ],
+            &mut cx,
+        );
+        start_pre_review(&item, &mut cx);
+        item.read_with(&cx, |item, _| {
+            let note = item.agent_review_note.as_ref().map(|(note, _)| note.to_string());
+            assert!(
+                note.as_deref()
+                    .is_some_and(|note| note.starts_with("Rework: The audit runs after the check.")),
+                "{note:?}"
+            );
+            // Only the comment is a draft; the verdict stays in Photon.
+            assert_eq!(item.drafts().len(), 1);
+            assert_eq!(item.drafts()[0].body, "Audit before the check?");
+        });
+        assert!(drawn("photon-review-agent-summary", &mut cx));
+        let summary = item.read_with(&cx, |item, _| item.agent_summary.clone());
+        assert_eq!(
+            summary.and_then(|summary| summary.one_thing).as_deref(),
+            Some("A failed login is never audited.")
+        );
     }
 
     #[gpui::test]

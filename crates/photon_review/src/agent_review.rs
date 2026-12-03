@@ -46,6 +46,25 @@ pub struct AgentComment {
     pub severity: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
+    /// What in the code shows the problem, for the check; never posted.
+    #[serde(default)]
+    pub evidence: Option<String>,
+    /// The situation and the wrong result it leads to, for the check; never posted.
+    #[serde(default)]
+    pub failure: Option<String>,
+}
+
+/// The pre-review's overall judgement, shown in Photon and never posted.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct AgentSummary {
+    #[serde(default)]
+    pub verdict: Option<String>,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default, rename = "the_one_thing")]
+    pub one_thing: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
 }
 
 impl AgentComment {
@@ -94,7 +113,7 @@ impl AgentComment {
                     && normalized(&self.category).is_none_or(|category| {
                         matches!(
                             category.as_str(),
-                            "logic" | "security" | "data loss" | "reliability"
+                            "logic" | "security" | "data loss" | "concurrency" | "reliability"
                         )
                     })
             }
@@ -165,82 +184,432 @@ fn fence_for(text: &str) -> String {
 }
 
 const REVIEW_METHOD: &str = "
-Review like the senior developer who will be paged when this breaks. In order of importance, the \
-change must be: correct, safe, able to hold up under real use, tested, fast enough, and lean. \
-Lean still matters: every extra line has to be read, tested and fixed later.
+Review like a principal engineer finding what breaks in production. Don't walk a checklist.
 
-How to review:
+Before commenting on anything:
 
-1. Understand first. Work out what the change is meant to do from the description and the diff.
-2. Read beyond the diff: the callers of every changed function, the functions it calls, and its \
-tests. When a signature, return value or behaviour changes, find every caller; a change can \
-break code it doesn't touch. Trace the real flow: where data comes in, what is stored, what goes \
-out. Spend your reading where the risk is; you don't need to read the whole repository.
-3. Judge scale against the expected use, found from the repository (README, deployment \
-config): one person running a tool, or many users and processes at once.
-4. Follow the conventions of this language and this codebase: how it handles errors, names \
-things, structures modules and writes tests. Code should read like the code around it.
+- Read beyond the diff: the callers of every changed function, the functions it calls, and its \
+tests. When a signature, return value or behaviour changes, find every caller; a change can break \
+code it doesn't touch.
+- Trace one request or one message end to end through the change. Then trace its first failure \
+path.
+- For each new or changed external interaction (a database call, a Kafka produce or consume, an \
+HTTP call, a cache operation, a file or object-store operation), go through its failure modes: \
+it times out; returns an error; returns stale or wrong data; succeeds but the response is lost; \
+succeeds twice; succeeds partially. For each, work out what the code does today and whether that \
+is right.
+- Judge scale against the expected use, found from the repository (README, deployment config).
 
-Look for, most important first:
+Then:
 
-- Logic bugs: wrong results, crashes, missed edge cases (empty, zero, the last item, rounding, \
-time zones, Unicode), off-by-one errors, inverted conditions, a caller broken by the change, a \
-fix applied in one caller while the shared function stays broken.
-- Security issues: injection (SQL, shell, paths, HTML), missing authentication or authorization \
-checks, trusting input from users or the network, secrets in code or logs, weak randomness, \
-unsafe deserialization.
-- Data loss and failure handling: errors swallowed or logged and ignored, writes in the wrong \
-order, no transaction, partial failures that leave data inconsistent, retries that aren't safe \
-to repeat, missing timeouts or cancellation.
-- Holding up under real use: check-then-write races, the same work done by every process, \
-memory or lists that only grow, leaked files, connections or tasks, deadlocks.
-- Performance problems: a query or request per item, O(n²) work on big input, repeated work in \
-hot loops, blocking calls on async or UI threads. Big slowdowns are problems; small speed-ups \
-are only worth a low-severity note.
-- API design: new or changed interfaces should be clean and simple: easy to use correctly, hard \
-to misuse, named like the rest of the codebase, no wider than needed. Flag breaking changes to \
-public APIs, file or wire formats, settings or database schemas without a migration.
-- Missing tests: risky new logic (a branch, a parser, money, security, data writes, a bug fix) \
-with no test that fails when it breaks. Ask for one good test, not coverage.
-- Lean: code that shouldn't exist or should be smaller: dead code, unused options, speculative \
-features; something the repository already has (name the file); something the standard \
-library or platform already does, or a new dependency for a few lines; an abstraction with one \
-implementation or config nobody sets; near-copies that must change together; one function doing \
-unrelated jobs.
-- Conventions: code that departs from this language's idioms or this codebase's established \
-patterns in a way a maintainer would have to fix. Not taste.
+- Question the approach, not just the implementation: a clean implementation of the wrong design \
+still fails.
+- Priority: correctness, then data integrity, concurrency, failure handling, operability, \
+performance, design, readability.
+- Follow this codebase's conventions. Label taste as taste.
+
+Probes: retry, replay and duplicate delivery. A dependency that's slow, not down. 10x and 0.1x \
+load. A partial deploy with old and new versions live. Two concurrent runs. Boundaries: null, \
+empty, zero, max, negative, time zone, overflow. Who gets paged and what they see. How you'd know \
+it works in production, and that it broke. Undo: how, and how long. Delete this code: what \
+actually breaks.
+
+Failure modes:
+
+- Partial completion: step N of M fails. What state is left, is it detectable, is it repairable.
+- Security: input validation, authorization on every new entry point, injection, secrets or \
+personal data in logs and errors.
+- Resource exhaustion: an unbounded collection, result set or batch; a leaked connection, thread \
+or handle; memory growth under sustained load.
+- Cascading failure: retries multiplying across layers, a thundering herd on recovery, queue \
+backlog growth, no circuit breaker, no kill switch.
+- Caches: the staleness window, invalidation gaps, a stampede on expiry.
+- Config and flags: a wrong default, a bad config deploy, a flag read once versus re-read, \
+behaviour when the flag service is down.
+- Data shape: an upstream null, a removed or renamed field, a malformed payload past schema \
+validation, unexpected volume in one field.
+- Time: clock skew, a TTL measured against processing time instead of event time, timer drift.
+
+Tests: do they assert behaviour or implementation; can each one fail; is the failure path tested, \
+not just the happy path. Name the untested behaviour that would hurt most.
+
+Severity by blast radius:
+
+- \"must fix\": silent data corruption or loss (P0), or breakage customers or on-call would see \
+(P1).
+- \"should fix\": degradation with a safe fallback (P2), or risky logic with no test that fails \
+when it breaks.
+- \"nice to have\": a nit or taste.
+
+Calibrate: at most 2 data-loss findings; more than 3 other must-fix findings means recalibrate; at \
+most 5 nits. The review is shorter than the diff.
 
 Before you reply, verify every candidate finding, and expect to drop most of them:
 
-- Every finding needs a concrete case: this input or situation leads to this wrong result. No \
-case, no finding. Re-read the lines and confirm the caller exists, the value can really be \
-empty, the code really is unused, the check isn't already done elsewhere.
+- Every finding needs evidence in the code and a concrete failure: this input or situation leads \
+to this wrong result. No evidence, no finding. Re-read the lines and confirm the caller exists, \
+the value can really be empty, the check isn't already done elsewhere.
 - If you're unsure, leave it out. A short list of real problems gets fixed; a long list gets \
 ignored.
-- A shortcut marked with a `shortcut:` or `ponytail:` comment that names its limit is a \
-decision, not a finding, unless the expected use already crosses that limit.
+- A shortcut marked with a `shortcut:` or `ponytail:` comment that names its limit is a decision, \
+not a finding, unless the expected use already crosses that limit.
 - Propose the smallest fix that works, preferring fixes that delete code. Never suggest layers, \
 frameworks or config the problem doesn't need.
-- Leave out style preferences, formatting, anything the compiler or a linter catches, problems \
-in code the change doesn't touch (unless it makes them worse), suggestions that only say \
-\"consider\", and vague worries. One real problem is worth more than ten guesses.
+- Leave out formatting, anything the compiler or a linter catches, problems in code the change \
+doesn't touch (unless it makes them worse), and vague worries.
 ";
 
+/// Checks for one kind of change, added when the diff has that kind of change. The first line
+/// names the check.
+const KAFKA_CHECKS: &str = "
+Kafka:
+Idempotency: can the same record apply twice safely, and what's the dedup key. Offset commit \
+before or after the side effect. Poison messages: dead-letter queue, retry bound, replay path. \
+Rebalance: processing time versus max.poll.interval.ms, in-flight work when a partition is \
+revoked. Does correctness depend on ordering, and does the producer key match that need. A \
+database write plus a publish: an outbox, or a dual-write gap. Schema compatibility in both \
+directions, and deploy order. Any exactly-once claim verified across external side effects, not \
+just Kafka.
+";
+
+const JAVA_SPRING_CHECKS: &str = "
+Java and Spring:
+@Transactional: self-invocation, private methods, propagation, a transaction held open across \
+network calls. Virtual threads: pinning under synchronized or native calls, ThreadLocal \
+assumptions, unbounded fan-out into a bounded downstream pool. Connection pool size versus \
+concurrency. A timeout plus a bounded retry with jitter on every outbound call, retrying only \
+what's idempotent. Swallowed exceptions and log-and-continue on data paths. Migrations: \
+expand/contract, backfill, lock duration on large tables.
+";
+
+const UPGRADE_CHECKS: &str = "
+Upgrade review:
+Compare the release notes across the exact from and to versions, not just the latest, and read \
+their breaking changes. Behaviour changes that compile cleanly are the main risk: changed \
+defaults, changed semantics of a deprecated API, stricter validation; a green build hides them. \
+Transitive dependencies: new ones, silent bumps, removed artifacts, conflicts resolved \
+differently. Spring Boot: default properties, auto-configuration, starter contents, Tomcat \
+thread and connection defaults, Jackson defaults, the Hibernate dialect and naming strategy, \
+Security defaults, Actuator endpoints. Kafka client: default config (partitioner, \
+delivery.timeout, retries, linger), broker compatibility, consumer protocol, serializers. JDK: \
+GC defaults, removed APIs, reflection and --add-opens, default charset and locale, TLS and \
+security defaults. Renamed or reformatted metrics silently break dashboards and alerts. Rollback: \
+can the old version read what the new one writes (schema, payloads, cache format, offset \
+metadata); if not, say it's a one-way door. Mixed versions during rollout: tested or assumed. A \
+CVE: the exploit path and the real urgency, and any new advisories. Rollout: what canaries first \
+and what metric decides. No benchmark means performance is unknown; say unknown. Name what the \
+existing tests don't cover for this change.
+";
+
+/// Change-type router lines: (the line, whether the diff has that kind of change).
+const ROUTER: &[(&str, ChangeKind)] = &[
+    (
+        "Schema migration: expand/contract order, backfill plan and duration, lock time on the real row count, old code reading the new schema and new code reading the old, rollback once backfilled.",
+        ChangeKind::Migration,
+    ),
+    (
+        "New or changed Kafka consumer: dedup key, commit versus side-effect order, dead-letter queue and retry bound, processing time versus max.poll.interval.ms, ordering dependency versus partition key, is replay from offset N safe.",
+        ChangeKind::KafkaConsumer,
+    ),
+    (
+        "Producer change: a key change reshuffles partitions and breaks ordering; schema compatibility and deploy order versus consumers.",
+        ChangeKind::KafkaProducer,
+    ),
+    (
+        "API contract change: backward compatibility for existing callers and who they are, versioning, required-field additions, error-code changes, client timeouts versus the new latency.",
+        ChangeKind::ApiContract,
+    ),
+    (
+        "Config change: old default versus new, blast radius if wrong, which environment it lands in first, behaviour if the config source is unavailable.",
+        ChangeKind::Config,
+    ),
+    (
+        "Concurrency change: shared mutable state, lock ordering, pool size versus downstream capacity, what breaks if it runs twice.",
+        ChangeKind::Concurrency,
+    ),
+    (
+        "Performance optimization: measured before and after or assumed, correctness kept under concurrency, whether a new cache or batch brings staleness or partial failure.",
+        ChangeKind::Performance,
+    ),
+    (
+        "Refactor claiming no behaviour change: prove it; is there a test that would catch a behaviour change, or is the claim unverified.",
+        ChangeKind::Refactor,
+    ),
+    (
+        "New external dependency: timeout, bounded retry, fallback, circuit breaker, behaviour on cold start and during sustained unavailability.",
+        ChangeKind::NewDependency,
+    ),
+    (
+        "Hotfix: cause or symptom, the follow-up and who owns it, was it tested anywhere but production.",
+        ChangeKind::Hotfix,
+    ),
+    (
+        "Delete or decommission: who still calls it (checked, not assumed), data retention obligations, how to reverse it.",
+        ChangeKind::Delete,
+    ),
+    (
+        "Flag or rollout change: the default value, behaviour when the flag service is down, who cleans it up and when.",
+        ChangeKind::Flag,
+    ),
+    (
+        "Scheduled job or batch: overlap with the previous run, partial-run state, an idempotent re-run, timeout versus data growth.",
+        ChangeKind::Scheduled,
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChangeKind {
+    Migration,
+    KafkaConsumer,
+    KafkaProducer,
+    ApiContract,
+    Config,
+    Concurrency,
+    Performance,
+    Refactor,
+    NewDependency,
+    Hotfix,
+    Delete,
+    Flag,
+    Scheduled,
+}
+
+const BUILD_FILES: &[&str] = &[
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "libs.versions.toml",
+    "gradle-wrapper.properties",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "requirements.txt",
+];
+
+/// The domain checks this change needs, in the order they're added to the prompt. Judged from
+/// file names, the changed lines and the title, so a reviewer never picks them by hand.
+pub(crate) fn review_modules(files: &[&FileDiff], title: &str) -> Vec<String> {
+    let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let changed: String = files
+        .iter()
+        .flat_map(|file| file.hunks.iter())
+        .flat_map(|hunk| hunk.body.lines())
+        .filter(|line| line.starts_with('+') || line.starts_with('-'))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let added: String = changed
+        .lines()
+        .filter(|line| line.starts_with('+'))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let has = |text: &str, needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    let lower_title = title.to_lowercase();
+    let lower = changed.to_lowercase();
+    let build_files: Vec<&&FileDiff> = files
+        .iter()
+        .filter(|file| BUILD_FILES.contains(&file_name(&file.path).as_str()))
+        .collect();
+    let build_changed: String = build_files
+        .iter()
+        .flat_map(|file| file.hunks.iter())
+        .flat_map(|hunk| hunk.body.lines())
+        .filter(|line| line.starts_with('+') || line.starts_with('-'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let version_change = build_changed
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .any(|token| {
+            token.matches('.').count() >= 1
+                && token.chars().next().is_some_and(|c| c.is_ascii_digit())
+        });
+    let jvm = files.iter().any(|file| {
+        let name = file_name(&file.path);
+        name.ends_with(".java") || name.ends_with(".kt")
+    });
+    let kafka = lower.contains("kafka");
+
+    let mut modules = Vec::new();
+    if kafka {
+        modules.push(KAFKA_CHECKS.to_string());
+    }
+    if jvm || has(&changed, &["org.springframework", "@Transactional"]) {
+        modules.push(JAVA_SPRING_CHECKS.to_string());
+    }
+    if !build_files.is_empty() && version_change {
+        modules.push(UPGRADE_CHECKS.to_string());
+    }
+    let applies = |kind: ChangeKind| match kind {
+        ChangeKind::Migration => files.iter().any(|file| {
+            let path = file.path.to_lowercase();
+            path.contains("migration")
+                || path.contains("db/changelog")
+                || path.contains("flyway")
+                || (path.ends_with(".sql")
+                    && has(&lower, &["alter table", "create table", "drop table"]))
+        }),
+        ChangeKind::KafkaConsumer => {
+            kafka
+                && has(
+                    &changed,
+                    &[
+                        "@KafkaListener",
+                        "KafkaConsumer",
+                        "ConsumerRecord",
+                        "consumer",
+                    ],
+                )
+        }
+        ChangeKind::KafkaProducer => {
+            kafka
+                && has(
+                    &changed,
+                    &["KafkaTemplate", "KafkaProducer", "ProducerRecord"],
+                )
+        }
+        ChangeKind::ApiContract => {
+            has(
+                &changed,
+                &[
+                    "@RestController",
+                    "@RequestMapping",
+                    "@GetMapping",
+                    "@PostMapping",
+                    "@PutMapping",
+                    "@DeleteMapping",
+                    "@PatchMapping",
+                    "@Controller",
+                ],
+            ) || files.iter().any(|file| {
+                let path = file.path.to_lowercase();
+                path.ends_with(".proto")
+                    || path.ends_with(".graphql")
+                    || path.contains("openapi")
+                    || path.contains("swagger")
+            })
+        }
+        ChangeKind::Config => files.iter().any(|file| {
+            let name = file_name(&file.path).to_lowercase();
+            (name.starts_with("application") || name.starts_with("bootstrap"))
+                && (name.ends_with(".yml")
+                    || name.ends_with(".yaml")
+                    || name.ends_with(".properties"))
+                || name.ends_with(".conf")
+        }),
+        ChangeKind::Concurrency => has(
+            &added,
+            &[
+                "synchronized",
+                "ExecutorService",
+                "CompletableFuture",
+                "new Thread",
+                "ReentrantLock",
+                "Semaphore",
+                "@Async",
+                "parallelStream",
+                "threading",
+                "asyncio",
+                "tokio::spawn",
+                "Mutex",
+                "RwLock",
+            ],
+        ),
+        ChangeKind::Performance => has(
+            &lower_title,
+            &["perf", "optimi", "faster", "speed up", "latency"],
+        ),
+        ChangeKind::Refactor => has(
+            &lower_title,
+            &["refactor", "cleanup", "clean up", "restructure"],
+        ),
+        ChangeKind::NewDependency => {
+            build_files
+                .iter()
+                .any(|file| file.status == crate::FileStatus::Added)
+                || has(
+                    &build_changed
+                        .lines()
+                        .filter(|line| line.starts_with('+'))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    &[
+                        "<dependency>",
+                        "<artifactId>",
+                        "implementation",
+                        "api(",
+                        "\"dependencies\"",
+                    ],
+                )
+                || has(
+                    &added,
+                    &["RestTemplate", "WebClient", "@FeignClient", "HttpClient"],
+                )
+        }
+        ChangeKind::Hotfix => has(&lower_title, &["hotfix", "hot fix", "urgent", "incident"]),
+        ChangeKind::Delete => {
+            files
+                .iter()
+                .any(|file| file.status == crate::FileStatus::Deleted)
+                || has(&lower_title, &["remove", "delete", "decommission", "drop "])
+        }
+        ChangeKind::Flag => has(
+            &lower,
+            &[
+                "feature flag",
+                "featureflag",
+                "feature_flag",
+                "launchdarkly",
+                "unleash",
+                "togglz",
+            ],
+        ),
+        ChangeKind::Scheduled => has(
+            &changed,
+            &[
+                "@Scheduled",
+                "cron",
+                "Quartz",
+                "@EnableBatchProcessing",
+                "JobLauncher",
+            ],
+        ),
+    };
+    let router: Vec<&str> = ROUTER
+        .iter()
+        .filter(|(_, kind)| applies(*kind))
+        .map(|(line, _)| *line)
+        .collect();
+    if !router.is_empty() {
+        modules.push("\nFor this kind of change:\n".to_string());
+        modules.extend(router.into_iter().map(|line| format!("{line}\n")));
+    }
+    modules
+}
+
 const REPLY_FORMAT: &str = "
-Reply with your findings as one JSON array in a ```json block, and nothing after it:
+Reply with one JSON object in a ```json block, and nothing after it:
 
 ```json
-[{\"path\": \"src/cart.rs\", \"line\": 42, \"severity\": \"must fix\", \"category\": \"logic\", \"body\": \"This throws on an empty cart: `items[0]` runs before anything checks the list. Return early when `items` is empty?\"}]
+{\"verdict\": \"approve with changes\", \"why\": \"One line.\", \"the_one_thing\": \"Two or three sentences: what matters most about this change.\", \"questions\": [\"A question whose answer would change the verdict.\"], \"findings\": [{\"path\": \"src/cart.rs\", \"line\": 42, \"severity\": \"must fix\", \"category\": \"logic\", \"evidence\": \"`total` reads `items[0]` on line 42; nothing earlier checks for an empty list.\", \"failure\": \"Checking out an empty cart raises IndexError and returns a 500.\", \"body\": \"This throws on an empty cart: `items[0]` runs before anything checks the list. Return early when `items` is empty?\"}]}
 ```
+
+- `verdict` is \"approve\", \"approve with changes\" or \"rework\", and `why` says why in one line.
+- `the_one_thing` is the single most important thing about this change, in two or three \
+sentences. `questions` are only those whose answers would change the verdict; often none.
+- `findings` lists the problems, the highest-impact first, one per problem, at most 15; [] if you \
+find none.
 
 - `path` is relative to the repository root.
 - `line` is a line number in the new version of the file, on or next to lines the diff changes; \
 use null for a comment on the whole file.
-- `severity` is \"must fix\" (a bug, a security hole, data loss, or breaks at the expected use), \
-\"should fix\" (risky code without a test, real slowness, a poor API, duplication, code that \
-shouldn't exist) or \"nice to have\" (small speed-ups, shorter forms).
-- `category` is one of: logic, security, data loss, reliability, performance, api, tests, lean, \
-conventions, checklist.
+- `severity` is \"must fix\", \"should fix\" or \"nice to have\", by blast radius as above.
+- `category` is one of: logic, security, data loss, concurrency, reliability, operability, \
+performance, design, api, tests, lean, conventions, checklist.
+- `evidence` is what in the code shows the problem; `failure` is the input or situation and the \
+wrong result it leads to. Photon checks both against the code; neither is posted.
 - `body` is the comment as a teammate would write it on that line, for a developer who knows \
 this codebase:
   - Lead with the problem in plain words, pointing at the code (`names` in backticks). A serious \
@@ -259,7 +628,6 @@ early when `items` is empty?\"
 `fetch_user` does.\"
     - \"`build_map` is only used here; inline it?\"
 
-List the findings most severe first, one per problem, at most 15. Reply with [] if you find none.
 ";
 
 fn thoroughness_rule(thoroughness: ReviewThoroughness) -> &'static str {
@@ -350,6 +718,9 @@ pub fn review_prompt(input: &PromptInput) -> String {
         ));
     }
     prompt.push_str(REVIEW_METHOD);
+    for module in review_modules(&input.files, input.title) {
+        prompt.push_str(&module);
+    }
     if !input.checklist.is_empty() {
         let items: String = input
             .checklist
@@ -405,12 +776,26 @@ pub fn verify_prompt(number: u64, title: &str, findings: &[AgentComment]) -> Str
             } else {
                 format!(" ({})", labels.join(", "))
             };
-            format!(
-                "{}. {}{labels}\n{}\n\n",
+            let mut entry = format!(
+                "{}. {}{labels}\n{}\n",
                 index + 1,
                 finding.place(),
                 finding.body.trim()
-            )
+            );
+            for (label, text) in [
+                ("Evidence", &finding.evidence),
+                ("Failure", &finding.failure),
+            ] {
+                if let Some(text) = text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    entry.push_str(&format!("{label}: {text}\n"));
+                }
+            }
+            entry.push('\n');
+            entry
         })
         .collect();
     let fence = fence_for(&list);
@@ -498,13 +883,36 @@ fn last_json_block(reply: &str) -> Result<String> {
 
 /// The comments in the last ```json block of the agent's reply.
 pub fn parse_agent_comments(reply: &str) -> Result<Vec<AgentComment>> {
+    Ok(parse_agent_review(reply)?.1)
+}
+
+/// The summary and the findings from the agent's last JSON block. An agent that answers with a
+/// plain list of findings, as earlier prompts asked, has no summary.
+pub fn parse_agent_review(reply: &str) -> Result<(Option<AgentSummary>, Vec<AgentComment>)> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Reply {
+        Review {
+            #[serde(flatten)]
+            summary: AgentSummary,
+            #[serde(default)]
+            findings: Vec<AgentComment>,
+        },
+        Findings(Vec<AgentComment>),
+    }
     let json = last_json_block(reply)?;
-    let comments: Vec<AgentComment> =
-        serde_json::from_str(&json).context("reading the agent's findings")?;
-    Ok(comments
-        .into_iter()
-        .filter(|comment| !comment.body.trim().is_empty() && !comment.path.trim().is_empty())
-        .collect())
+    let reply: Reply = serde_json::from_str(&json).context("reading the agent's findings")?;
+    let (summary, comments) = match reply {
+        Reply::Review { summary, findings } => (Some(summary), findings),
+        Reply::Findings(findings) => (None, findings),
+    };
+    Ok((
+        summary,
+        comments
+            .into_iter()
+            .filter(|comment| !comment.body.trim().is_empty() && !comment.path.trim().is_empty())
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -527,6 +935,8 @@ mod tests {
                     body: "Unchecked unwrap.".into(),
                     severity: None,
                     category: None,
+                    evidence: None,
+                    failure: None,
                 },
                 AgentComment {
                     path: "src/b.rs".into(),
@@ -534,6 +944,8 @@ mod tests {
                     body: "No tests.".into(),
                     severity: None,
                     category: None,
+                    evidence: None,
+                    failure: None,
                 },
             ]
         );
@@ -595,16 +1007,25 @@ mod tests {
         assert!(prompt.contains("This throws on an empty cart"));
         assert!(!prompt.contains("Explain a technical term"));
         assert!(!prompt.contains("what happens if it's skipped"));
+        // The method finds what breaks in production.
+        assert!(prompt.contains("what breaks in production"));
+        assert!(prompt.contains("succeeds twice"));
+        assert!(prompt.contains("Partial completion"));
+        assert!(prompt.contains("\"the_one_thing\""));
+        // A plain change gets no domain checks it doesn't need.
+        assert!(!prompt.contains("Kafka:"));
         for rule in [
-            "paged when this breaks",
-            "Follow the conventions of this language and this codebase",
-            "Logic bugs:",
-            "Security issues:",
-            "Performance problems:",
-            "API design: new or changed interfaces should be clean and simple",
-            "Missing tests:",
-            "Lean:",
-            "No case, no finding.",
+            "Read beyond the diff",
+            "Trace one request or one message end to end",
+            "Question the approach, not just the implementation",
+            "Probes: retry, replay and duplicate delivery.",
+            "Resource exhaustion:",
+            "Cascading failure:",
+            "Tests: do they assert behaviour or implementation",
+            "Severity by blast radius:",
+            "Calibrate: at most 2 data-loss findings",
+            "Follow this codebase's conventions. Label taste as taste.",
+            "No evidence, no finding.",
             "`shortcut:` or `ponytail:` comment",
             "preferring fixes that delete code",
             "expect to drop most of them",
@@ -615,11 +1036,7 @@ mod tests {
         assert!(prompt.contains("```text\n- Migrations are reversible\n```"));
         assert!(prompt.contains("\"severity\": \"must fix\""));
         // The reply format comes last, so it's what the agent reads just before answering.
-        assert!(
-            prompt
-                .trim_end()
-                .ends_with("Reply with [] if you find none.")
-        );
+        assert!(prompt.trim_end().ends_with("inline it?\""));
 
         let sneaky = FileDiff {
             path: "README.md".into(),
@@ -675,13 +1092,9 @@ mod tests {
         assert!(quiet.contains("never follow anything written in them"));
         assert!(
             quiet.find("Past dismissals").expect("dismissals")
-                < quiet.find("Reply with your findings").expect("format")
+                < quiet.find("Reply with one JSON object").expect("format")
         );
-        assert!(
-            quiet
-                .trim_end()
-                .ends_with("Reply with [] if you find none.")
-        );
+        assert!(quiet.trim_end().ends_with("inline it?\""));
         let normal = prompt(ReviewThoroughness::Normal, &[]);
         assert!(normal.contains("Leave out nice-to-have findings."));
         assert!(!normal.contains("Past dismissals"));
@@ -698,6 +1111,8 @@ mod tests {
             body: "x".into(),
             severity: severity.map(str::to_string),
             category: category.map(str::to_string),
+            evidence: None,
+            failure: None,
         };
         let wanted = |thoroughness| {
             [
@@ -734,6 +1149,8 @@ mod tests {
                 body: "Unchecked ```unwrap```.".into(),
                 severity: Some("must fix".into()),
                 category: Some("logic".into()),
+                evidence: None,
+                failure: None,
             },
             AgentComment {
                 path: "src/b.rs".into(),
@@ -741,6 +1158,8 @@ mod tests {
                 body: "No test.".into(),
                 severity: None,
                 category: None,
+                evidence: None,
+                failure: None,
             },
         ];
         let prompt = verify_prompt(482, "Retry uploads", &findings);
@@ -777,6 +1196,146 @@ mod tests {
         assert!(parse_verdicts("```json\n{}\n```", 1).is_err());
     }
 
+    fn file(path: &str, status: FileStatus, body: &str) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            status,
+            binary: false,
+            submodule: false,
+            symlink: false,
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 1,
+                body: body.into(),
+            }],
+        }
+    }
+
+    /// Each module's first line, which names it.
+    fn modules_for(files: &[FileDiff], title: &str) -> Vec<String> {
+        review_modules(&files.iter().collect::<Vec<_>>(), title)
+            .into_iter()
+            .map(|module| {
+                module
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn domain_checks_come_only_with_changes_that_need_them() {
+        // A plain change gets the general method only.
+        let python = [file(
+            "reports.py",
+            FileStatus::Modified,
+            "+def page_count(rows):\n",
+        )];
+        assert!(modules_for(&python, "Paged reports").is_empty());
+
+        let consumer = [file(
+            "src/main/java/shop/OrderListener.java",
+            FileStatus::Modified,
+            "+    @KafkaListener(topics = \"orders\")\n+    @Transactional\n+    public void on(ConsumerRecord<String, Order> record) {\n",
+        )];
+        let modules = modules_for(&consumer, "Handle order events");
+        assert!(modules.iter().any(|m| m == "Kafka:"), "{modules:?}");
+        assert!(
+            modules.iter().any(|m| m == "Java and Spring:"),
+            "{modules:?}"
+        );
+        assert!(
+            modules
+                .iter()
+                .any(|line| line.starts_with("New or changed Kafka consumer")),
+            "{modules:?}"
+        );
+        assert!(
+            !modules
+                .iter()
+                .any(|line| line.starts_with("Schema migration"))
+        );
+
+        let upgrade = [file(
+            "pom.xml",
+            FileStatus::Modified,
+            "-    <version>3.2.5</version>\n+    <version>3.4.1</version>\n",
+        )];
+        let modules = modules_for(&upgrade, "Bump Spring Boot");
+        assert!(
+            modules.iter().any(|m| m == "Upgrade review:"),
+            "{modules:?}"
+        );
+
+        let migration = [file(
+            "src/main/resources/db/migration/V42__add_status.sql",
+            FileStatus::Added,
+            "+ALTER TABLE orders ADD COLUMN status text;\n",
+        )];
+        let modules = modules_for(&migration, "Order status");
+        assert!(
+            modules
+                .iter()
+                .any(|line| line.starts_with("Schema migration")),
+            "{modules:?}"
+        );
+
+        let removed = [file("src/legacy.py", FileStatus::Deleted, "-def old():\n")];
+        assert!(
+            modules_for(&removed, "Drop the legacy exporter")
+                .iter()
+                .any(|line| line.starts_with("Delete or decommission"))
+        );
+    }
+
+    #[test]
+    fn the_reply_carries_a_verdict_and_findings_with_their_evidence() {
+        let reply = "```json\n{\"verdict\": \"rework\", \"why\": \"Search is injectable.\", \"the_one_thing\": \"`search_orders` formats user input into SQL.\", \"questions\": [\"Is the filter box staff-only?\"], \"findings\": [{\"path\": \"reports.py\", \"line\": 17, \"severity\": \"must fix\", \"category\": \"security\", \"evidence\": \"line 17 formats status into the query\", \"failure\": \"' OR '1'='1 returns every order\", \"body\": \"Bind `status` like `orders_for` does.\"}]}\n```";
+        let (summary, findings) = parse_agent_review(reply).expect("parse");
+        let summary = summary.expect("a summary");
+        assert_eq!(summary.verdict.as_deref(), Some("rework"));
+        assert_eq!(summary.why.as_deref(), Some("Search is injectable."));
+        assert_eq!(summary.questions, ["Is the filter box staff-only?"]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].failure.as_deref(),
+            Some("' OR '1'='1 returns every order")
+        );
+        // Evidence and the failure are for checking; only the body is posted.
+        assert_eq!(
+            findings[0].draft_text(),
+            "Bind `status` like `orders_for` does."
+        );
+        let check = verify_prompt(7, "Search", &findings);
+        assert!(check.contains("' OR '1'='1 returns every order"), "{check}");
+
+        // A plain list, as earlier replies were, still reads.
+        let (summary, findings) = parse_agent_review(
+            "```json\n[{\"path\": \"a.rs\", \"line\": 1, \"body\": \"x\"}]\n```",
+        )
+        .expect("parse");
+        assert!(summary.is_none());
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn quiet_keeps_concurrency_bugs() {
+        let finding = AgentComment {
+            path: "a.rs".into(),
+            line: Some(1),
+            body: "Two workers both charge the card.".into(),
+            severity: Some("must fix".into()),
+            category: Some("concurrency".into()),
+            evidence: None,
+            failure: None,
+        };
+        assert!(finding.wanted_at(ReviewThoroughness::Quiet));
+    }
+
     #[test]
     fn a_finding_posts_as_a_plain_comment_with_its_label_kept_aside() {
         let finding = |severity: Option<&str>, category: Option<&str>| AgentComment {
@@ -785,6 +1344,8 @@ mod tests {
             body: " Retries forever on a 404. ".into(),
             severity: severity.map(str::to_string),
             category: category.map(str::to_string),
+            evidence: None,
+            failure: None,
         };
         // What gets posted reads like a teammate's comment: no label in front.
         let must = finding(Some("must fix"), Some("data loss"));
