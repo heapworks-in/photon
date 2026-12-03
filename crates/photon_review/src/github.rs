@@ -1548,6 +1548,7 @@ mod tests {
             general: false,
             post_state: crate::PostState::Unposted,
             from_agent: false,
+            agent_tag: None,
         }
     }
 
@@ -1577,6 +1578,7 @@ mod tests {
             crate::Draft {
                 post_state: crate::PostState::Sending,
                 from_agent: false,
+                agent_tag: None,
                 ..draft("src/upload.rs", 41, 41, "Maybe posted")
             },
         ];

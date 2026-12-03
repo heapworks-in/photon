@@ -107,6 +107,7 @@ impl Domain for ReviewDb {
             body TEXT NOT NULL,
             reason TEXT NOT NULL
         ) STRICT;",
+        "ALTER TABLE drafts ADD COLUMN agent_tag TEXT;",
     ];
 }
 
@@ -144,6 +145,8 @@ pub struct Draft {
     pub post_state: PostState,
     /// Written by the agent pre-review, so deleting it asks why.
     pub from_agent: bool,
+    /// The agent's severity and category, shown beside the draft and never posted.
+    pub agent_tag: Option<String>,
 }
 
 /// Why an agent finding was dismissed, fed back to later pre-reviews of the repository.
@@ -230,7 +233,16 @@ thread_local! {
 
 type DraftRow = (
     (i64, String, String, i64, i64),
-    (String, String, String, bool, bool, i64, bool),
+    (
+        String,
+        String,
+        String,
+        bool,
+        bool,
+        i64,
+        bool,
+        Option<String>,
+    ),
 );
 
 type TrackedRow = (String, String, String, i64, String, String, String);
@@ -321,7 +333,7 @@ impl ReviewDb {
         let number = i64::try_from(key.number)?;
         self.select_bound::<(String, String, String, i64), DraftRow>(
             "SELECT id, path, side, start_line, end_line,
-                    commit_sha, anchor_text, body, outdated, general, sending, agent
+                    commit_sha, anchor_text, body, outdated, general, sending, agent, agent_tag
              FROM drafts WHERE host = ?1 AND owner = ?2 AND repo = ?3 AND number = ?4
              ORDER BY id",
         )?((
@@ -334,7 +346,7 @@ impl ReviewDb {
         .map(
             |(
                 (id, path, side, start_line, end_line),
-                (commit, anchor_text, body, outdated, general, sending, from_agent),
+                (commit, anchor_text, body, outdated, general, sending, from_agent, agent_tag),
             )| {
                 Ok(Draft {
                     id: Some(id),
@@ -353,6 +365,7 @@ impl ReviewDb {
                     general,
                     post_state: PostState::from_column(sending),
                     from_agent,
+                    agent_tag,
                 })
             },
         )
@@ -386,6 +399,7 @@ impl ReviewDb {
                 draft.general,
                 draft.post_state.to_column(),
                 draft.from_agent,
+                draft.agent_tag,
             ),
         );
         let key = draft.key;
@@ -394,15 +408,16 @@ impl ReviewDb {
                 connection.exec_bound::<(_, i64)>(
                     "UPDATE drafts SET path = ?1, side = ?2, start_line = ?3, end_line = ?4,
                         commit_sha = ?5, anchor_text = ?6, body = ?7, outdated = ?8, general = ?9,
-                        sending = ?10, agent = ?11
-                     WHERE id = ?12",
+                        sending = ?10, agent = ?11, agent_tag = ?12
+                     WHERE id = ?13",
                 )?((fields, id))?;
                 Ok(id)
             }
             None => connection.select_row_bound::<_, i64>(
                 "INSERT INTO drafts(host, owner, repo, number, path, side, start_line,
-                        end_line, commit_sha, anchor_text, body, outdated, general, sending, agent)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                        end_line, commit_sha, anchor_text, body, outdated, general, sending, agent,
+                        agent_tag)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                      RETURNING id",
             )?(((key.host, key.owner, key.repo, number), fields))?
             .context("insert returned no id"),
@@ -823,6 +838,7 @@ mod tests {
             general: false,
             post_state: crate::PostState::Unposted,
             from_agent: false,
+            agent_tag: None,
         }
     }
 
@@ -881,6 +897,7 @@ mod tests {
         second.general = true;
         second.post_state = PostState::EarlierVersionPosted;
         second.from_agent = true;
+        second.agent_tag = Some("must fix · logic".into());
         second.id = Some(db.save_draft(second.clone()).await.unwrap());
         let mut other = draft(8, "src/a.rs", 1);
         other.id = Some(db.save_draft(other.clone()).await.unwrap());
@@ -891,6 +908,7 @@ mod tests {
         );
 
         first.body = "Why not?".into();
+        first.agent_tag = Some("nice to have · lean".into());
         first.start_line = 4;
         first.commit = "def".into();
         assert_eq!(

@@ -289,11 +289,7 @@ impl ReviewItem {
             if draft.general {
                 continue;
             }
-            let (_, severity, text) = if draft.from_agent {
-                agent_lead(&draft.body)
-            } else {
-                (None, None, draft.body.as_str())
-            };
+            let (_, severity, text) = draft_labels(draft);
             rows.push(CommentRow {
                 key: CommentKey::Draft(view.local_id),
                 author: "you".to_string(),

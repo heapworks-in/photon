@@ -213,6 +213,7 @@ mod tests {
             general: false,
             post_state: crate::PostState::Unposted,
             from_agent: false,
+            agent_tag: None,
         }
     }
 

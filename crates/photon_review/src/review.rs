@@ -412,6 +412,9 @@ pub struct ReviewItem {
     hide_whitespace: bool,
     hide_moves: bool,
     hide_generated: bool,
+    whole_files: bool,
+    /// Files whose header button flipped them from what `whole_files` says.
+    whole_file_flips: HashSet<String>,
     checklist_open: bool,
     photon_checked_open: bool,
     author_boxes_open: bool,
@@ -1178,6 +1181,69 @@ fn meaning_renderer(item: WeakEntity<ReviewItem>, header: MeaningHeader) -> Rend
     })
 }
 
+/// The Whole File / Changes Only button on each changed file's header in the review's diff.
+struct WholeFileButton {
+    review: WeakEntity<ReviewItem>,
+}
+
+impl editor::Addon for WholeFileButton {
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn render_buffer_header_controls(
+        &self,
+        _: &multi_buffer::ExcerptBoundaryInfo,
+        buffer: &language::BufferSnapshot,
+        _: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let review = self.review.upgrade()?;
+        let review_ref = review.read(cx);
+        // Only the pull request's own files; unchanged code shown for context has no button.
+        let path = review_ref
+            .files
+            .iter()
+            .find(|file| {
+                file.contents.as_ref().is_some_and(|(contents, _)| {
+                    contents.read(cx).remote_id() == buffer.remote_id()
+                })
+            })?
+            .diff
+            .path
+            .clone();
+        let whole = review_ref.shows_whole_file(&path);
+        let (label, tooltip) = if whole {
+            ("Changes Only", "Show only the changed lines of this file")
+        } else {
+            (
+                "Whole File",
+                "Show every line of this file, with the changes in place",
+            )
+        };
+        Some(
+            div()
+                .debug_selector({
+                    let path = path.clone();
+                    move || format!("photon-review-whole-file-{path}")
+                })
+                .child(
+                    Button::new(
+                        SharedString::from(format!("photon-review-whole-file-{path}")),
+                        label,
+                    )
+                    .style(ButtonStyle::Subtle)
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(move |_, _, cx| {
+                        review.update(cx, |review, cx| review.toggle_whole_file(&path, cx));
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 fn buffer_for<'a>(files: &'a [LoadedFile], path: &str) -> Option<&'a Entity<Buffer>> {
     files
         .iter()
@@ -1279,6 +1345,30 @@ const SEVERITIES: [&str; 3] = ["must fix", "should fix", "nice to have"];
 
 /// An agent draft's lead, "Category (severity): " or "severity: ", split from the rest of its
 /// text (see `AgentComment::draft_text`).
+/// A draft's category and severity, and the text to show. An agent draft keeps them in its tag;
+/// one saved before the tag existed carries them at the start of its text.
+pub(crate) fn draft_labels(draft: &Draft) -> (Option<&str>, Option<&str>, &str) {
+    if !draft.from_agent {
+        return (None, None, draft.body.as_str());
+    }
+    match draft.agent_tag.as_deref() {
+        Some(tag) => {
+            let (first, second) = match tag.split_once(" · ") {
+                Some((first, second)) => (Some(first), Some(second)),
+                None => (Some(tag), None),
+            };
+            let is_severity = |text: &str| SEVERITIES.contains(&text.to_ascii_lowercase().as_str());
+            match (first, second) {
+                (Some(severity), category) if is_severity(severity) => {
+                    (category, Some(severity), draft.body.as_str())
+                }
+                (category, _) => (category, None, draft.body.as_str()),
+            }
+        }
+        None => agent_lead(&draft.body),
+    }
+}
+
 fn agent_lead(body: &str) -> (Option<&str>, Option<&str>, &str) {
     let is_severity = |text: &str| SEVERITIES.contains(&text.to_ascii_lowercase().as_str());
     let Some((lead, rest)) = body.split_once(": ") else {
@@ -2114,6 +2204,10 @@ impl ReviewItem {
             });
             editor
         });
+        let review = cx.weak_entity();
+        editor.update(cx, |editor, _| {
+            editor.register_addon(WholeFileButton { review })
+        });
         let (lsp_handles, changed_rows) = index_files(&project, &files, cx);
         let mut subscriptions = Vec::new();
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
@@ -2285,6 +2379,8 @@ impl ReviewItem {
             hide_whitespace: false,
             hide_moves: false,
             hide_generated: false,
+            whole_files: false,
+            whole_file_flips: HashSet::new(),
             checklist_open: false,
             photon_checked_open: false,
             author_boxes_open: false,
@@ -2684,6 +2780,26 @@ impl ReviewItem {
         cx.notify();
     }
 
+    fn toggle_whole_files(&mut self, cx: &mut Context<Self>) {
+        self.whole_files = !self.whole_files;
+        // The menu sets every file at once.
+        self.whole_file_flips.clear();
+        self.show_step(cx);
+        cx.notify();
+    }
+
+    fn shows_whole_file(&self, path: &str) -> bool {
+        self.whole_files != self.whole_file_flips.contains(path)
+    }
+
+    fn toggle_whole_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.whole_file_flips.remove(path) {
+            self.whole_file_flips.insert(path.to_string());
+        }
+        self.show_step(cx);
+        cx.notify();
+    }
+
     fn toggle_diff_view(&mut self, whitespace: bool, cx: &mut Context<Self>) {
         if whitespace {
             self.hide_whitespace = !self.hide_whitespace;
@@ -3011,6 +3127,7 @@ impl ReviewItem {
                 drafts.push(Draft {
                     post_state: PostState::Unposted,
                     from_agent: false,
+                    agent_tag: None,
                     ..latest.clone()
                 });
                 sent.push((*local_id, sync.clone(), latest.body.clone()));
@@ -3944,6 +4061,7 @@ impl ReviewItem {
                 )
             }
         };
+        let agent_tag = comment.tag();
         Draft {
             id: None,
             key: self.detail.summary.key.clone(),
@@ -3958,6 +4076,7 @@ impl ReviewItem {
             general,
             post_state: PostState::Unposted,
             from_agent: true,
+            agent_tag,
         }
     }
 
@@ -4586,6 +4705,7 @@ impl ReviewItem {
             general: false,
             post_state: crate::PostState::Unposted,
             from_agent: false,
+            agent_tag: None,
         };
         let local_id = self.push_draft(draft);
         self.open_composer(local_id, window, cx);
@@ -4823,11 +4943,7 @@ impl ReviewItem {
             let Some(draft) = self.drafts.get(index) else {
                 continue;
             };
-            let (category, severity, text) = if draft.from_agent {
-                agent_lead(&draft.body)
-            } else {
-                (None, None, draft.body.as_str())
-            };
+            let (category, severity, text) = draft_labels(draft);
             let labels = (
                 category.map(|text| SharedString::from(text.to_string())),
                 severity.map(|text| SharedString::from(text.to_string())),
@@ -5498,7 +5614,11 @@ impl ReviewItem {
                     let end = rows.end.saturating_sub(1).clamp(start, max_row);
                     Point::new(start, 0)..Point::new(end, snapshot.line_len(end))
                 });
-                let ranges = build_excerpt_ranges(ranges, HUNK_CONTEXT_LINES, &snapshot);
+                let ranges = if self.shows_whole_file(path) {
+                    build_excerpt_ranges([Point::zero()..snapshot.max_point()], 0, &snapshot)
+                } else {
+                    build_excerpt_ranges(ranges, HUNK_CONTEXT_LINES, &snapshot)
+                };
                 entries.push((key, buffer.clone(), ranges));
             }
 
@@ -6542,6 +6662,7 @@ impl ReviewItem {
         let item = cx.weak_entity();
         let (hide_whitespace, hide_moves, hide_generated) =
             (self.hide_whitespace, self.hide_moves, self.hide_generated);
+        let whole_files = self.whole_files;
         let since_offered = self.changes_since_review_offered();
         let since_on = self.showing_changes_since_review()
             || (self.loading_since_review && !self.unreviewed_view);
@@ -6623,8 +6744,14 @@ impl ReviewItem {
                                 }
                             },
                         )
-                        .when(since_offered || unreviewed_offered, |menu| {
-                            menu.separator().header("Show")
+                        .separator()
+                        .header("Show")
+                        .toggleable_entry("Whole Files", whole_files, IconPosition::Start, None, {
+                            let item = item.clone();
+                            move |_, cx| {
+                                item.update(cx, |item, cx| item.toggle_whole_files(cx))
+                                    .log_err();
+                            }
                         })
                         .when(unreviewed_offered, |menu| {
                             let item = item.clone();
@@ -9204,6 +9331,114 @@ fn verify_password(user: &str, password: &str) -> bool {
         assert!(text(&item, &mut cx).contains("let row10 = 10;"));
     }
 
+    #[gpui::test]
+    async fn whole_files_shows_every_line_of_a_changed_file(cx: &mut TestAppContext) {
+        let lines = |changed: &str| -> String {
+            (1..=40)
+                .map(|row| match row {
+                    20 => format!("{changed}\n"),
+                    row => format!("// line {row}\n"),
+                })
+                .collect()
+        };
+        let (item, mut cx) = open_item(
+            cx,
+            json!({ "src": { "long.rs": lines("// new") } }),
+            vec![modified("src/long.rs", lines("// old").leak())],
+            Graph {
+                functions: Vec::new(),
+                calls: Vec::new(),
+            },
+            true,
+            None,
+        )
+        .await;
+        settle(&mut cx);
+        assert!(text(&item, &mut cx).contains("// line 18"));
+        assert!(!text(&item, &mut cx).contains("// line 2\n"));
+        assert!(!text(&item, &mut cx).contains("// line 40"));
+
+        click("photon-review-view", &mut cx);
+        click("MENU_ITEM-Whole Files", &mut cx);
+        settle(&mut cx);
+        let whole = text(&item, &mut cx);
+        assert!(whole.contains("// line 1\n") && whole.contains("// line 40"));
+        assert!(whole.contains("// new"));
+
+        click("photon-review-view", &mut cx);
+        click("MENU_ITEM-Whole Files", &mut cx);
+        settle(&mut cx);
+        assert!(!text(&item, &mut cx).contains("// line 40"));
+    }
+
+    #[gpui::test]
+    async fn whole_file_opens_one_file_with_a_single_click(cx: &mut TestAppContext) {
+        let lines = |prefix: &str, changed: &str| -> String {
+            (1..=40)
+                .map(|row| match row {
+                    20 => format!("{changed}\n"),
+                    row => format!("// {prefix} {row}\n"),
+                })
+                .collect()
+        };
+        let (item, mut cx) = open_item(
+            cx,
+            json!({ "src": {
+                "first.rs": lines("first", "// first new"),
+                "second.rs": lines("second", "// second new"),
+            } }),
+            vec![
+                modified("src/first.rs", lines("first", "// first old").leak()),
+                modified("src/second.rs", lines("second", "// second old").leak()),
+            ],
+            Graph {
+                functions: Vec::new(),
+                calls: Vec::new(),
+            },
+            true,
+            None,
+        )
+        .await;
+        settle(&mut cx);
+        let shows = |prefix: &str, item: &Entity<ReviewItem>, cx: &mut VisualTestContext| {
+            let text = text(item, cx);
+            text.contains(&format!("// {prefix} 1\n")) && text.contains(&format!("// {prefix} 40"))
+        };
+        assert!(!shows("first", &item, &mut cx), "changes only, to start");
+
+        click("photon-review-whole-file-src/first.rs", &mut cx);
+        settle(&mut cx);
+        assert!(shows("first", &item, &mut cx));
+        assert!(text(&item, &mut cx).contains("// first new"));
+
+        // Another file isn't opened with it, and the choice is kept across steps.
+        item.update_in(&mut cx, |item, window, cx| item.select_step(1, window, cx));
+        settle(&mut cx);
+        assert!(!shows("second", &item, &mut cx));
+        item.update_in(&mut cx, |item, window, cx| item.select_step(0, window, cx));
+        settle(&mut cx);
+        assert!(shows("first", &item, &mut cx));
+
+        click("photon-review-whole-file-src/first.rs", &mut cx);
+        settle(&mut cx);
+        assert!(
+            !shows("first", &item, &mut cx),
+            "Changes Only closes it again"
+        );
+
+        // With every file whole, one file's button closes just that file.
+        click("photon-review-view", &mut cx);
+        click("MENU_ITEM-Whole Files", &mut cx);
+        settle(&mut cx);
+        assert!(shows("first", &item, &mut cx));
+        click("photon-review-whole-file-src/first.rs", &mut cx);
+        settle(&mut cx);
+        assert!(!shows("first", &item, &mut cx));
+        item.update_in(&mut cx, |item, window, cx| item.select_step(1, window, cx));
+        settle(&mut cx);
+        assert!(shows("second", &item, &mut cx));
+    }
+
     fn run(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -10279,6 +10514,7 @@ fn verify_password(user: &str, password: &str) -> bool {
             general: false,
             post_state: crate::PostState::Unposted,
             from_agent: false,
+            agent_tag: None,
         }
     }
 
@@ -11196,6 +11432,7 @@ fn verify_password(user: &str, password: &str) -> bool {
             vec![Draft {
                 body: "Security (must fix): Audit before the check?".into(),
                 from_agent: true,
+                agent_tag: None,
                 ..current_draft("src/login.rs", 3, "    audit(user);")
             }],
         )
@@ -11212,6 +11449,31 @@ fn verify_password(user: &str, password: &str) -> bool {
                     .contains_key("Audit before the check?")
             );
         });
+    }
+
+    #[test]
+    fn an_agent_drafts_label_comes_from_its_tag_or_its_old_text() {
+        let mut draft = stored_draft("src/login.rs", 3, "audit(user);");
+        draft.body = "Wrong order.".into();
+        draft.from_agent = true;
+        draft.agent_tag = Some("must fix · logic".into());
+        assert_eq!(
+            draft_labels(&draft),
+            (Some("logic"), Some("must fix"), "Wrong order.")
+        );
+        // Drafts saved before the tag existed carry their label in the text.
+        draft.agent_tag = None;
+        draft.body = "Logic (must fix): Wrong order.".into();
+        assert_eq!(
+            draft_labels(&draft),
+            (Some("Logic"), Some("must fix"), "Wrong order.")
+        );
+        // A person's draft is only text, even if it looks like a label.
+        draft.from_agent = false;
+        assert_eq!(
+            draft_labels(&draft),
+            (None, None, "Logic (must fix): Wrong order.")
+        );
     }
 
     #[test]
@@ -12151,16 +12413,17 @@ fn verify_password(user: &str, password: &str) -> bool {
             prompts[1].0
         );
         item.read_with(&cx, |item, _| {
-            let bodies: Vec<&str> = item
+            // What gets posted reads like a person's comment; the label stays beside it.
+            let drafts: Vec<(&str, Option<&str>)> = item
                 .drafts()
                 .iter()
-                .map(|draft| draft.body.as_str())
+                .map(|draft| (draft.body.as_str(), draft.agent_tag.as_deref()))
                 .collect();
             assert_eq!(
-                bodies,
+                drafts,
                 [
-                    "Security (must fix): Audit before the check?",
-                    "Logic (must fix): Wrong order."
+                    ("Audit before the check?", Some("must fix · security")),
+                    ("Wrong order.", Some("must fix · logic"))
                 ]
             );
         });
@@ -12173,6 +12436,7 @@ fn verify_password(user: &str, password: &str) -> bool {
             vec![Draft {
                 body: "**Logic** (must fix): Audit before the check?".into(),
                 from_agent: true,
+                agent_tag: None,
                 ..current_draft("src/login.rs", 3, "    audit(user);")
             }],
         )
@@ -12554,6 +12818,7 @@ fn verify_password(user: &str, password: &str) -> bool {
         let maybe_posted = Draft {
             post_state: crate::PostState::Sending,
             from_agent: false,
+            agent_tag: None,
             ..current_draft("src/login.rs", 3, "    audit(user);")
         };
         let (item, mut cx, database) = open_with_drafts(
@@ -12642,6 +12907,7 @@ fn verify_password(user: &str, password: &str) -> bool {
             general: true,
             post_state: PostState::Sending,
             from_agent: false,
+            agent_tag: None,
             ..stored_draft("src/login.rs", 2, "    gone();")
         };
         let (item, mut cx, database) = open_with_drafts(cx, vec![stuck.clone(), stuck]).await;
