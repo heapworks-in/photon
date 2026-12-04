@@ -5013,6 +5013,11 @@ mod tests {
             "{report}"
         );
         assert!(report.contains(expected_problem), "{report}");
+        // Read from the real server's own log.
+        assert!(
+            report.contains("| Import, from the server's log | finished;"),
+            "{report}"
+        );
 
         // Fixed on disk, the server loads the build and the panel traces by itself.
         for (name, text) in working_build {

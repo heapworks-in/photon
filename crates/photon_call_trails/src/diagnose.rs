@@ -64,6 +64,52 @@ pub(crate) struct ServerFacts {
     pub modules: Option<Vec<String>>,
     /// Whether the file is outside every source folder it loaded, when it can say.
     pub outside_modules: Option<bool>,
+    /// What it reports working on right now, like "Importing Gradle project(s) 40%".
+    pub busy: Vec<String>,
+    /// What its own log says about this session's import (jdtls only).
+    pub log: Option<JdtlsLog>,
+}
+
+/// The current session of jdtls's log (`<workspace>/.metadata/.log`), as far as importing goes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct JdtlsLog {
+    pub import_finished: bool,
+    pub projects_imported: usize,
+    /// Error and warning messages, oldest first.
+    pub problems: Vec<String>,
+}
+
+/// Reads the last session of an Eclipse-format log: `!ENTRY <plugin> <severity> …` then
+/// `!MESSAGE …`, where severity 4 is an error and 2 a warning.
+pub(crate) fn parse_jdtls_log(text: &str) -> JdtlsLog {
+    let session = text.rfind("!SESSION").map_or(text, |start| &text[start..]);
+    let mut log = JdtlsLog::default();
+    let mut severity = None;
+    for line in session.lines() {
+        if let Some(entry) = line.strip_prefix("!ENTRY ") {
+            severity = entry
+                .split_whitespace()
+                .nth(1)
+                .and_then(|level| level.parse::<u8>().ok());
+        } else if let Some(message) = line.strip_prefix("!MESSAGE ") {
+            let message = message.trim();
+            if message == ">> initialization job finished" {
+                log.import_finished = true;
+            }
+            if let Some(count) = message
+                .strip_prefix("Progressive import: reporting ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|count| count.parse::<usize>().ok())
+            {
+                log.projects_imported += count;
+            }
+            if matches!(severity, Some(2 | 4)) {
+                log.problems.push(message.chars().take(300).collect());
+            }
+            severity = None;
+        }
+    }
+    log
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +127,8 @@ pub(crate) struct Facts {
     pub photon_found: Probe<usize>,
     /// A build file with an error from the server, and the line that names it.
     pub build_error: Option<(String, String)>,
+    /// Maven and Gradle files in the file's folder and each folder above it, up to the project.
+    pub build_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +214,59 @@ pub(crate) fn verdict(facts: &Facts) -> Verdict {
                  VPN and repository access), then click Try Again in the Call Hierarchy panel."
             ),
         };
+    }
+    let loaded_nothing = server
+        .modules
+        .as_ref()
+        .is_some_and(|modules| modules.is_empty());
+    if server.outside_modules == Some(true) || loaded_nothing {
+        if !server.busy.is_empty() {
+            return Verdict {
+                title: format!("{language} is still loading the project"),
+                why: format!("{name} is working on: {}.", server.busy.join("; ")),
+                fix: "Wait for it to finish (the status bar shows its progress); the Call \
+                      Hierarchy panel tries again by itself. A first import of a large build \
+                      can take several minutes."
+                    .into(),
+            };
+        }
+        if let Some(log) = server.log.as_ref().filter(|log| log.projects_imported == 0) {
+            if let Some(problem) = log.problems.first() {
+                return Verdict {
+                    title: format!("{language} couldn't import the build"),
+                    why: format!("{name}'s log says: {problem}"),
+                    fix: "Fix what the log names (often a dependency repository it can't \
+                          reach or log in to, so check VPN and credentials, or the Java version \
+                          the build needs), then click Try Again in the Call Hierarchy panel."
+                        .into(),
+                };
+            }
+            if log.import_finished && loaded_nothing {
+                return if facts.build_files.is_empty() {
+                    Verdict {
+                        title: format!("{language} found no build for this file"),
+                        why: format!(
+                            "There's no pom.xml or build.gradle in {}'s folder or any folder \
+                             above it in the project, so {name} has no project to put it in.",
+                            facts.file
+                        ),
+                        fix: "Open the folder that holds the build as the project, or add the \
+                              source folder to lsp.jdtls.settings.java.project.sourcePaths."
+                            .into(),
+                    }
+                } else {
+                    Verdict {
+                        title: format!("{language} didn't import the build"),
+                        why: format!(
+                            "{name} finished starting and logged no error, yet imported no \
+                             project, though {} is there.",
+                            facts.build_files.join(", ")
+                        ),
+                        fix: fresh_workspace,
+                    }
+                };
+            }
+        }
     }
     if server.outside_modules == Some(true) {
         let modules = server
@@ -331,6 +432,48 @@ pub(crate) fn report(facts: &Facts, verdict: &Verdict, photon_version: &str) -> 
         "Errors in this file".into(),
         facts.errors_in_file.to_string(),
     ));
+    if let Some(server) = &facts.server {
+        rows.push((
+            "Server is working on".into(),
+            if server.busy.is_empty() {
+                "nothing".into()
+            } else {
+                server.busy.join("; ")
+            },
+        ));
+        if let Some(log) = &server.log {
+            rows.push((
+                "Import, from the server's log".into(),
+                if log.import_finished {
+                    format!("finished; {} projects imported", log.projects_imported)
+                } else {
+                    format!("not finished; {} projects so far", log.projects_imported)
+                },
+            ));
+            rows.push((
+                "Errors in the server's log".into(),
+                if log.problems.is_empty() {
+                    "none".into()
+                } else {
+                    log.problems
+                        .iter()
+                        .rev()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                },
+            ));
+        }
+    }
+    rows.push((
+        "Build files above this file".into(),
+        if facts.build_files.is_empty() {
+            "none".into()
+        } else {
+            facts.build_files.join(", ")
+        },
+    ));
 
     let mut text = format!(
         "# Code navigation diagnosis\n\n**{}**\n\n**Why:** {}\n\n**Fix:** {}\n\n## What was checked\n\n| Check | Result |\n|---|---|\n",
@@ -471,10 +614,13 @@ async fn gather(
                     symbols: Probe::TimedOut,
                     modules: None,
                     outside_modules: None,
+                    busy: busy_work(&lsp_store, server.server_id(), cx),
+                    log: None,
                 }
             }),
             photon_found: Probe::TimedOut,
             build_error: None,
+            build_files: build_files_above(project, buffer_ref, cx),
         };
         let abs_path = buffer_ref
             .file()
@@ -500,6 +646,18 @@ async fn gather(
             )
         });
 
+    let fs = cx.update(|_, cx| project.read(cx).fs().clone())?;
+    let log_path = facts
+        .server
+        .as_ref()
+        .and_then(|server| server.workspace_folder.as_ref())
+        .map(|folder| std::path::Path::new(folder).join(".metadata/.log"));
+    if let Some(log_path) = log_path
+        && let Ok(text) = fs.load(&log_path).await
+        && let Some(server) = facts.server.as_mut()
+    {
+        server.log = Some(parse_jdtls_log(&text));
+    }
     let (Some(server), Some(abs_path), Some(server_facts)) =
         (server, abs_path, facts.server.as_mut())
     else {
@@ -595,13 +753,74 @@ async fn gather(
                 modules.push(module.clone());
             }
         }
-        let fs = cx.update(|_, cx| project.read(cx).fs().clone())?;
         let outside = modules_without(&abs_path, folders, fs.as_ref()).await;
         let server_facts = facts.server.as_mut().expect("checked above");
         server_facts.outside_modules = Some(outside.is_some());
         server_facts.modules = Some(modules);
     }
     Ok(facts)
+}
+
+/// What the server reports working on, like "Importing Gradle project(s) 40%".
+fn busy_work(
+    lsp_store: &Entity<project::LspStore>,
+    server_id: language::LanguageServerId,
+    cx: &gpui::App,
+) -> Vec<String> {
+    lsp_store
+        .read(cx)
+        .language_server_statuses()
+        .find(|(id, _)| *id == server_id)
+        .map(|(_, status)| {
+            status
+                .pending_work
+                .values()
+                .filter_map(|work| {
+                    let mut text = [work.title.as_deref(), work.message.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(": ");
+                    if let Some(percentage) = work.percentage {
+                        text.push_str(&format!(" {percentage}%"));
+                    }
+                    (!text.trim().is_empty()).then_some(text)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Maven and Gradle files in the buffer's folder and each folder above it, within its worktree.
+fn build_files_above(project: &Entity<Project>, buffer: &Buffer, cx: &gpui::App) -> Vec<String> {
+    const NAMES: &[&str] = &[
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ];
+    let Some(file) = buffer.file() else {
+        return Vec::new();
+    };
+    let Some(worktree) = project.read(cx).worktree_for_id(file.worktree_id(cx), cx) else {
+        return Vec::new();
+    };
+    let worktree = worktree.read(cx);
+    let mut found = Vec::new();
+    let mut folder = file.path().parent();
+    while let Some(dir) = folder {
+        for name in NAMES {
+            if let Ok(name) = util::rel_path::RelPath::from_unix_str(name) {
+                let path = dir.join(name);
+                if worktree.entry_for_path(&path).is_some() {
+                    found.push(path.as_unix_str().to_string());
+                }
+            }
+        }
+        folder = dir.parent();
+    }
+    found
 }
 
 fn contains(range: &lsp::Range, position: lsp::Position) -> bool {
@@ -665,6 +884,84 @@ fn symbols_around(
 mod tests {
     use super::*;
 
+    const LOG: &str = "!SESSION 2026-12-01 09:00:00.000 ---
+!ENTRY org.eclipse.jdt.ls.core 4 0 2026-12-01 09:00:05.000
+!MESSAGE An old error from a previous session
+
+!SESSION 2026-12-04 10:00:00.000 ---
+!ENTRY org.eclipse.jdt.ls.core 1 0 2026-12-04 10:00:01.000
+!MESSAGE Importers: GradleProjectImporter, MavenProjectImporter
+!ENTRY org.eclipse.jdt.ls.core 4 0 2026-12-04 10:00:40.000
+!MESSAGE Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized
+!STACK 0
+org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve
+	at org.gradle.Foo.bar(Foo.java:1)
+!ENTRY org.eclipse.jdt.ls.core 2 0 2026-12-04 10:00:41.000
+!MESSAGE Synchronization problems: 1
+!ENTRY org.eclipse.jdt.ls.core 1 0 2026-12-04 10:00:42.000
+!MESSAGE >> initialization job finished
+";
+
+    #[test]
+    fn reads_the_latest_session_of_jdtls_log() {
+        let log = parse_jdtls_log(LOG);
+        assert!(log.import_finished);
+        assert_eq!(log.projects_imported, 0);
+        assert_eq!(
+            log.problems,
+            [
+                "Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized",
+                "Synchronization problems: 1"
+            ]
+        );
+        let imported = parse_jdtls_log(
+            "!SESSION x\n!ENTRY a 1 0 t\n!MESSAGE Progressive import: reporting 2 new project(s)\n!ENTRY a 1 0 t\n!MESSAGE Progressive import: reporting 1 new project(s)\n",
+        );
+        assert_eq!(imported.projects_imported, 3);
+        assert!(!imported.import_finished);
+        assert!(imported.problems.is_empty());
+    }
+
+    #[test]
+    fn says_why_java_loaded_no_module() {
+        let mut server = java_server();
+        server.modules = Some(Vec::new());
+        server.outside_modules = Some(true);
+
+        let mut busy = server.clone();
+        busy.busy = vec!["Importing Gradle project(s) 40%".into()];
+        let outcome = verdict(&facts(Some(busy)));
+        assert_eq!(outcome.title, "Java is still loading the project");
+        assert!(outcome.why.contains("Importing Gradle project(s) 40%"));
+
+        let mut failed = server.clone();
+        failed.log = Some(parse_jdtls_log(LOG));
+        let outcome = verdict(&facts(Some(failed)));
+        assert_eq!(outcome.title, "Java couldn't import the build");
+        assert!(
+            outcome.why.contains("401 from server: Unauthorized"),
+            "{}",
+            outcome.why
+        );
+
+        let mut no_build = server;
+        no_build.log = Some(JdtlsLog {
+            import_finished: true,
+            ..JdtlsLog::default()
+        });
+        let mut no_build_facts = facts(Some(no_build));
+        assert_eq!(
+            verdict(&no_build_facts).title,
+            "Java found no build for this file"
+        );
+
+        no_build_facts.build_files = vec!["coushipper/build.gradle".into()];
+        let outcome = verdict(&no_build_facts);
+        assert_eq!(outcome.title, "Java didn't import the build");
+        assert!(outcome.why.contains("coushipper/build.gradle"));
+        assert!(outcome.fix.contains("/Users/me/Library/Caches/jdtls-abc"));
+    }
+
     fn java_server() -> ServerFacts {
         ServerFacts {
             name: "jdtls".into(),
@@ -677,6 +974,8 @@ mod tests {
             symbols: Probe::Answered((12, None)),
             modules: Some(vec!["core".into(), "web".into()]),
             outside_modules: Some(false),
+            busy: Vec::new(),
+            log: None,
         }
     }
 
@@ -692,6 +991,7 @@ mod tests {
             server,
             photon_found: Probe::Answered(0),
             build_error: None,
+            build_files: Vec::new(),
         }
     }
 
@@ -800,6 +1100,8 @@ mod tests {
             "| Modules loaded | core, web |",
             "| File in a loaded module | yes |",
             "| Build errors | none |",
+            "| Server is working on | nothing |",
+            "| Build files above this file | none |",
             "Photon 0.1.19-alpha.1",
             "What's the root cause",
         ] {
