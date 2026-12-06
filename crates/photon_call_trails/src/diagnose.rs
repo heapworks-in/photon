@@ -85,7 +85,32 @@ pub(crate) fn parse_jdtls_log(text: &str) -> JdtlsLog {
     let session = text.rfind("!SESSION").map_or(text, |start| &text[start..]);
     let mut log = JdtlsLog::default();
     let mut severity = None;
+    // The deepest cause in the stack under the last problem, or the stack's first line.
+    let mut cause: Option<String> = None;
+    let mut in_stack = false;
+    let add_cause = |log: &mut JdtlsLog, cause: &mut Option<String>| {
+        if let (Some(cause), Some(problem)) = (cause.take(), log.problems.last_mut()) {
+            problem.push_str(&format!(" (caused by {cause})"));
+        }
+    };
     for line in session.lines() {
+        if line.starts_with("!STACK") {
+            in_stack = true;
+            continue;
+        }
+        if in_stack && !line.starts_with('!') {
+            let line = line.trim();
+            if let Some(deeper) = line.strip_prefix("Caused by: ") {
+                cause = Some(deeper.chars().take(300).collect());
+            } else if cause.is_none() && !line.is_empty() && !line.starts_with("at ") {
+                cause = Some(line.chars().take(300).collect());
+            }
+            continue;
+        }
+        if line.starts_with("!ENTRY") || line.starts_with("!SESSION") {
+            add_cause(&mut log, &mut cause);
+            in_stack = false;
+        }
         if let Some(entry) = line.strip_prefix("!ENTRY ") {
             severity = entry
                 .split_whitespace()
@@ -105,10 +130,14 @@ pub(crate) fn parse_jdtls_log(text: &str) -> JdtlsLog {
             }
             if matches!(severity, Some(2 | 4)) {
                 log.problems.push(message.chars().take(300).collect());
+            } else {
+                // A stack under an informational entry isn't a problem's cause.
+                cause = None;
             }
             severity = None;
         }
     }
+    add_cause(&mut log, &mut cause);
     log
 }
 
@@ -230,7 +259,12 @@ pub(crate) fn verdict(facts: &Facts) -> Verdict {
                     .into(),
             };
         }
-        if let Some(log) = server.log.as_ref().filter(|log| log.projects_imported == 0) {
+        // A log can count a project while none of the build's modules loaded.
+        if let Some(log) = server
+            .log
+            .as_ref()
+            .filter(|log| log.projects_imported == 0 || loaded_nothing)
+        {
             if let Some(problem) = log.problems.first() {
                 return Verdict {
                     title: format!("{language} couldn't import the build"),
@@ -910,7 +944,7 @@ org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve
         assert_eq!(
             log.problems,
             [
-                "Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized",
+                                "Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized (caused by org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve)",
                 "Synchronization problems: 1"
             ]
         );
@@ -920,6 +954,42 @@ org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve
         assert_eq!(imported.projects_imported, 3);
         assert!(!imported.import_finished);
         assert!(imported.problems.is_empty());
+    }
+
+    #[test]
+    fn a_log_error_keeps_its_root_cause() {
+        let log = parse_jdtls_log(
+            "!SESSION x
+!ENTRY org.eclipse.jdt.ls.core 4 0 t
+!MESSAGE Synchronize Gradle projects with workspace failed due to an error connecting to the Gradle build.
+!STACK 0
+org.gradle.tooling.GradleConnectionException: Could not install Gradle distribution from 'https://nexus.example/gradle-8.5-bin.zip'.
+	at org.gradle.Foo.bar(Foo.java:1)
+Caused by: java.net.UnknownHostException: nexus.example
+	at java.base/java.net.Inet6AddressImpl.lookupAllHostAddr(Native Method)
+!ENTRY org.eclipse.jdt.ls.core 1 0 t
+!MESSAGE Progressive import: reporting 1 new project(s)
+",
+        );
+        assert_eq!(
+            log.problems,
+            [
+                "Synchronize Gradle projects with workspace failed due to an error connecting to the Gradle build. (caused by java.net.UnknownHostException: nexus.example)"
+            ]
+        );
+        // Nothing loaded and an import error: the build couldn't be imported, even though the
+        // log counted a project.
+        let mut server = java_server();
+        server.modules = Some(Vec::new());
+        server.outside_modules = Some(true);
+        server.log = Some(log);
+        let outcome = verdict(&facts(Some(server)));
+        assert_eq!(outcome.title, "Java couldn't import the build");
+        assert!(
+            outcome.why.contains("UnknownHostException: nexus.example"),
+            "{}",
+            outcome.why
+        );
     }
 
     #[test]
