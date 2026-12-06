@@ -794,9 +794,9 @@ impl CallHierarchyPanel {
                 }
                 self.ask_again(*language_server_id, window, cx);
             }
-            // Progress while a trace waits, so the loading line stays current.
+            // Progress while a trace waits, so the loading line and note stay current.
             LspStoreEvent::LanguageServerUpdate { .. }
-                if matches!(self.content, Content::LoadingRoot) =>
+                if matches!(self.content, Content::LoadingRoot) || self.empty_trace.is_some() =>
             {
                 cx.notify()
             }
@@ -2453,6 +2453,46 @@ impl CallHierarchyPanel {
             .into_any_element()
     }
 
+    /// The note above the start screen: what the language server is loading while it answered
+    /// nothing mid-import (it's asked again when that work ends), otherwise why it found nothing.
+    fn shown_note(&self, cx: &App) -> Option<(SharedString, SharedString)> {
+        self.not_found.as_ref()?;
+        if let Some(language) = self
+            .empty_trace
+            .as_ref()
+            .and_then(|empty| empty.buffer.upgrade())
+            .and_then(|buffer| buffer.read(cx).language().map(|language| language.name()))
+            && let Some(progress) = self.latest_progress(&language, cx)
+        {
+            let line = progress_line(language.as_ref(), progress);
+            let work = line
+                .strip_prefix(&format!("{}: ", language.as_ref()))
+                .unwrap_or(&line)
+                .to_string();
+            return Some((
+                format!("{} is loading the project", language.as_ref()).into(),
+                work.into(),
+            ));
+        }
+        self.not_found.clone()
+    }
+
+    fn latest_progress<'a>(
+        &self,
+        language: &language::LanguageName,
+        cx: &'a App,
+    ) -> Option<&'a project::LanguageServerProgress> {
+        self.project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .language_server_statuses()
+            .filter(|(_, status)| status.language_name.as_ref() == Some(language))
+            .flat_map(|(_, status)| status.pending_work.values())
+            .filter(|progress| !progress.is_disk_based_diagnostics_progress)
+            .max_by_key(|progress| progress.last_update_at)
+    }
+
     /// "Loading…", with the language server's latest progress while it has some: on a large
     /// project the first search for callers waits on the server's indexing.
     fn loading_message(&self, cx: &App) -> String {
@@ -2514,23 +2554,29 @@ impl CallHierarchyPanel {
                     .pt_8()
                     .pb_4()
                     .gap_1()
-                    .children(self.not_found.as_ref().map(|(title, body)| {
+                                        .children(self.shown_note(cx).map(|(title, body)| {
+                        // Loading: the note is the server's progress, and it's asked again after.
+                        let loading = self.not_found.as_ref().map(|(shown, _)| shown) != Some(&title);
                         v_flex()
                             .debug_selector(|| "call-trail-not-found".into())
                             .items_center()
                             .pb_4()
                             .gap_1()
-                            .child(Icon::new(IconName::Warning).color(Color::Warning))
-                            .child(Label::new(title.clone()).weight(FontWeight::SEMIBOLD))
+                            .child(if loading {
+                                Icon::new(IconName::ArrowCircle).color(Color::Muted)
+                            } else {
+                                Icon::new(IconName::Warning).color(Color::Warning)
+                            })
+                            .child(Label::new(title).weight(FontWeight::SEMIBOLD))
                             .child(
                                 div().text_center().child(
-                                    Label::new(body.clone())
+                                    Label::new(body)
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 ),
                             )
-                            .child({
-                                let file_name = self.build_error.as_ref().map(|error| {
+                                                        .child({
+                                let file_name = self.build_error.as_ref().filter(|_| !loading).map(|error| {
                                     error.path.path.file_name().unwrap_or_default().to_string()
                                 });
                                 let button = |id: &'static str, label: SharedString| {
@@ -2554,7 +2600,7 @@ impl CallHierarchyPanel {
                                                 })),
                                             )
                                     }))
-                                    .when(self.import_server.is_some(), |this| {
+                                    .when(self.import_server.is_some() && !loading, |this| {
                                         this.child(
                                             div()
                                                 .debug_selector(|| "call-trail-reload-build".into())
@@ -5351,6 +5397,67 @@ mod tests {
             report.contains("| Call hierarchy, as Photon showed it | 1 found |"),
             "{report}"
         );
+    }
+
+    #[gpui::test]
+    async fn shows_the_import_while_the_server_is_still_loading(cx: &mut TestAppContext) {
+        // jdtls answers "nothing" while it imports the build; the panel says so, with progress.
+        let mut setup = setup(true, cx).await;
+        setup.answer_prepare_with(None);
+        setup.show_in_panel(1);
+        let progress = |percentage| lsp::WorkDoneProgressBegin {
+            title: "Importing projects in workspace".into(),
+            percentage: Some(percentage),
+            ..lsp::WorkDoneProgressBegin::default()
+        };
+        setup
+            .server
+            .start_progress_with("import", progress(45), std::time::Duration::from_secs(5))
+            .await;
+        setup.cx.run_until_parked();
+        let note = |setup: &mut Setup| {
+            setup.panel.read_with(setup.cx, |panel, cx| {
+                panel
+                    .shown_note(cx)
+                    .map(|(title, body)| (title.to_string(), body.to_string()))
+            })
+        };
+        assert_eq!(
+            note(&mut setup),
+            Some((
+                "Rust is loading the project".to_string(),
+                "Importing projects in workspace · 45%".to_string()
+            ))
+        );
+        assert!(setup.cx.debug_bounds("call-trail-reload-build").is_none());
+
+        // Photon keeps one progress update per 100 ms; a real import reports slower than that.
+        setup
+            .cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        setup
+            .server
+            .notify::<lsp::notification::Progress>(lsp::ProgressParams {
+                token: lsp::NumberOrString::String("import".into()),
+                value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Report(
+                    lsp::WorkDoneProgressReport {
+                        percentage: Some(80),
+                        ..lsp::WorkDoneProgressReport::default()
+                    },
+                )),
+            });
+        setup.cx.run_until_parked();
+        assert_eq!(
+            note(&mut setup).map(|(_, body)| body),
+            Some("Importing projects in workspace · 80%".to_string())
+        );
+
+        // Done: it traces by itself.
+        setup.answer_prepare_with(Some("helper"));
+        setup.server.end_progress("import");
+        setup.cx.run_until_parked();
+        assert_eq!(setup.root().as_deref(), Some("helper"));
     }
 
     #[gpui::test]
