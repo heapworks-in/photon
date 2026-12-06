@@ -4765,6 +4765,34 @@ mod tests {
         .await;
     }
 
+    #[gpui::test]
+    #[ignore = "starts the real Java language server"]
+    async fn real_jdtls_names_a_gradle_it_cannot_download(cx: &mut TestAppContext) {
+        // jdtls logs nothing while it can't fetch the wrapper's Gradle; Photon looks itself.
+        // The verdict depends on what jdtls falls back to, so this checks what Photon reads from
+        // the machine itself; the verdicts have their own tests. A Gradle home of its own keeps
+        // jdtls's attempted download out of the user's.
+        let gradle_home = util::test::TempTree::new(json!({}));
+        real_jdtls_case_in(
+            "src/main/java/app/App.java",
+            &[
+                ("settings.gradle", "rootProject.name = 'app'\n"),
+                ("build.gradle", "plugins { id 'java' }\n"),
+                (
+                    "gradle/wrapper/gradle-wrapper.properties",
+                    "distributionUrl=https\\://nexus.internal.example.invalid/gradle/gradle-8.7-bin.zip\n",
+                ),
+            ],
+            "",
+            "| Gradle wrapper | 8.7 from nexus.internal.example.invalid |\n| Gradle downloaded | no |\n| Download host resolves | no |",
+                        "",
+            &[],
+            Some(gradle_home.path()),
+            cx,
+        )
+        .await;
+    }
+
     async fn real_jdtls_build_case(
         broken_build: &[(&str, &str)],
         expected_problem: &str,
@@ -4788,6 +4816,53 @@ mod tests {
         expected_title: &str,
         expected_problem: &str,
         working_build: &[(&str, &str)],
+        cx: &mut TestAppContext,
+    ) {
+        real_jdtls_case_with_report(
+            source,
+            broken_build,
+            expected_title,
+            expected_problem,
+            expected_title,
+            working_build,
+            cx,
+        )
+        .await;
+    }
+
+    /// `expected_report` is the diagnosis's verdict; with no `working_build` the case ends there.
+    async fn real_jdtls_case_with_report(
+        source: &str,
+        broken_build: &[(&str, &str)],
+        expected_title: &str,
+        expected_problem: &str,
+        expected_report: &str,
+        working_build: &[(&str, &str)],
+        cx: &mut TestAppContext,
+    ) {
+        real_jdtls_case_in(
+            source,
+            broken_build,
+            expected_title,
+            expected_problem,
+            expected_report,
+            working_build,
+            None,
+            cx,
+        )
+        .await;
+    }
+
+    /// With `gradle_user_home`, jdtls and the diagnosis use it instead of the user's.
+    #[allow(clippy::too_many_arguments)]
+    async fn real_jdtls_case_in(
+        source: &str,
+        broken_build: &[(&str, &str)],
+        expected_title: &str,
+        expected_problem: &str,
+        expected_report: &str,
+        working_build: &[(&str, &str)],
+        gradle_user_home: Option<&std::path::Path>,
         cx: &mut TestAppContext,
     ) {
         const APP: &str = "package app;\n\npublic class App {\n    public static void main(String[] args) {\n        helper();\n    }\n\n    static void helper() {\n    }\n}\n";
@@ -4858,7 +4933,16 @@ mod tests {
                 "Java",
                 FakeLspAdapter {
                     name: "jdtls",
-                    initialization_options: photon_navigation::with_java_settings(None, &[], true),
+                    // jdtls reads its import settings at startup, so the Gradle home goes here too.
+                    initialization_options: photon_navigation::with_java_settings(
+                        gradle_user_home.map(|home| {
+                            json!({"settings": {"java": {"import": {"gradle": {
+                                "user": {"home": home.display().to_string()},
+                            }}}}})
+                        }),
+                        &[],
+                        true,
+                    ),
                     ..FakeLspAdapter::default()
                 },
             );
@@ -4891,9 +4975,15 @@ mod tests {
                             "binary": {"path": java, "arguments": arguments},
                             // Offline, so a build that can't load fails here instead of online.
                             "settings": photon_navigation::with_java_settings(
-                                Some(json!({"java": {"import": {
+                                                                Some(json!({"java": {"import": {
                                     "maven": {"offline": {"enabled": true}},
-                                    "gradle": {"offline": {"enabled": true}},
+                                    "gradle": match gradle_user_home {
+                                        Some(home) => json!({
+                                            "offline": {"enabled": true},
+                                            "user": {"home": home.display().to_string()},
+                                        }),
+                                        None => json!({"offline": {"enabled": true}}),
+                                    },
                                 }}})),
                                 &[],
                                 false,
@@ -4979,11 +5069,18 @@ mod tests {
 
         // Until the server has run, the panel waits for it; then it says why it found nothing.
         trace_helper(cx);
-        wait_for(cx, expected_title, &|cx| {
-            not_found_title(cx).as_deref() == Some(expected_title)
-        });
-        let body = panel.read_with(cx, |panel, _| panel.not_found.clone().unwrap().1);
-        assert!(body.contains(expected_problem), "{body}");
+        if expected_title.is_empty() {
+            // Only the report's rows are checked: wait for the panel to settle either way.
+            wait_for(cx, "the panel to settle", &|cx| {
+                not_found_title(cx).is_some() || root(cx).is_some()
+            });
+        } else {
+            wait_for(cx, expected_title, &|cx| {
+                not_found_title(cx).as_deref() == Some(expected_title)
+            });
+            let body = panel.read_with(cx, |panel, _| panel.not_found.clone().unwrap().1);
+            assert!(body.contains(expected_problem), "{body}");
+        }
 
         // The diagnosis, asking the same real server, names the same cause.
         let diagnose = |cx: &mut VisualTestContext| -> String {
@@ -5008,16 +5105,25 @@ mod tests {
             text
         };
         let report = diagnose(cx);
+        if expected_report.is_empty() {
+            for row in expected_problem.lines() {
+                assert!(report.contains(row), "missing {row:?} in:\n{report}");
+            }
+            return;
+        }
         assert!(
-            report.contains(&format!("**{expected_title}**")),
+            report.contains(&format!("**{expected_report}**")),
             "{report}"
         );
-        assert!(report.contains(expected_problem), "{report}");
         // Read from the real server's own log.
         assert!(
             report.contains("| Import, from the server's log | finished;"),
             "{report}"
         );
+        if working_build.is_empty() {
+            return;
+        }
+        assert!(report.contains(expected_problem), "{report}");
 
         // Fixed on disk, the server loads the build and the panel traces by itself.
         for (name, text) in working_build {

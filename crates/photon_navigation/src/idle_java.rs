@@ -171,7 +171,13 @@ mod tests {
         ))
     }
 
-    async fn java_project(root: &str, cx: &mut TestAppContext) -> (Entity<Project>, futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>) {
+    async fn java_project(
+        root: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Project>,
+        futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
+    ) {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(root, json!({ "App.java": "class App { void run() {} }\n" }))
             .await;
@@ -193,10 +199,15 @@ mod tests {
         project: &Entity<Project>,
         root: &str,
         cx: &mut VisualTestContext,
-    ) -> (Entity<language::Buffer>, project::lsp_store::OpenLspBufferHandle) {
+    ) -> (
+        Entity<language::Buffer>,
+        project::lsp_store::OpenLspBufferHandle,
+    ) {
         let path = format!("{root}/App.java");
         project
-            .update(cx, |project, cx| project.open_local_buffer_with_lsp(path, cx))
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path, cx)
+            })
             .await
             .unwrap()
     }
@@ -240,7 +251,11 @@ mod tests {
         (multi_workspace, a, b, cx.clone())
     }
 
-    fn show(multi_workspace: &Entity<MultiWorkspace>, tab: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    fn show(
+        multi_workspace: &Entity<MultiWorkspace>,
+        tab: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) {
         multi_workspace.update_in(cx, |mw, window, cx| {
             let source = Some(mw.workspace().downgrade());
             mw.activate(tab.clone(), source, window, cx)
@@ -267,9 +282,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn an_unused_tab_pauses_its_java_server_and_resumes_when_shown(
-        cx: &mut TestAppContext,
-    ) {
+    async fn an_unused_tab_pauses_its_java_server_and_resumes_when_shown(cx: &mut TestAppContext) {
         let (multi_workspace, mut a, b, mut cx) = two_tabs(cx).await;
         show(&multi_workspace, &b.workspace, &mut cx);
 
@@ -277,8 +290,14 @@ mod tests {
         assert!(java_server_running(&a, &mut cx), "not yet");
 
         wait(Duration::from_secs(60), &mut cx);
-        assert!(!java_server_running(&a, &mut cx), "paused once unused for long enough");
-        assert!(java_server_running(&b, &mut cx), "the tab in use keeps its server");
+        assert!(
+            !java_server_running(&a, &mut cx),
+            "paused once unused for long enough"
+        );
+        assert!(
+            java_server_running(&b, &mut cx),
+            "the tab in use keeps its server"
+        );
 
         show(&multi_workspace, &a.workspace, &mut cx);
         assert!(a.servers.next().await.is_some(), "a new Java server starts");
@@ -334,7 +353,10 @@ mod tests {
         wait(PAUSE_AFTER, &mut cx);
         show(&multi_workspace, &a.workspace, &mut cx);
         wait(Duration::ZERO, &mut cx);
-        assert!(!java_server_running(&a, &mut cx), "Photon only resumes what it paused");
+        assert!(
+            !java_server_running(&a, &mut cx),
+            "Photon only resumes what it paused"
+        );
     }
 
     #[gpui::test]

@@ -158,6 +158,81 @@ pub(crate) struct Facts {
     pub build_error: Option<(String, String)>,
     /// Maven and Gradle files in the file's folder and each folder above it, up to the project.
     pub build_files: Vec<String>,
+    /// The Gradle wrapper of the build holding the file, when it has one.
+    pub gradle: Option<GradleFacts>,
+    /// Java major versions installed on this machine, and which one jdtls would start with.
+    pub java_versions: Vec<u32>,
+}
+
+/// What the project's Gradle wrapper asks for, and whether this machine can get it. jdtls fetches
+/// the wrapper's Gradle before it can read the build, and says nothing while that hangs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GradleFacts {
+    /// The folder holding `gradle/wrapper`, relative to the project; empty for its root.
+    pub folder: String,
+    pub version: Option<String>,
+    /// Where the wrapper downloads Gradle from.
+    pub host: Option<String>,
+    /// Gradle of that version is already in the Gradle user home's `wrapper/dists`.
+    pub downloaded: bool,
+    /// Whether the download host's name resolves; `None` when it didn't need checking.
+    pub host_resolves: Option<bool>,
+    /// Setting names in `~/.gradle/gradle.properties` about proxies and repositories, never
+    /// their values, which can be passwords.
+    pub settings: Vec<String>,
+}
+
+/// The Gradle version and download host in a `gradle-wrapper.properties`.
+pub(crate) fn parse_wrapper(properties: &str) -> (Option<String>, Option<String>) {
+    let Some(url) = properties.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "distributionUrl")
+            .then(|| value.trim().replace("\\:", ":").replace("\\=", "="))
+    }) else {
+        return (None, None);
+    };
+    let host = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', ':']).next())
+        .filter(|host| !host.is_empty())
+        .map(str::to_string);
+    let version = url
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.strip_prefix("gradle-"))
+        .and_then(|rest| {
+            rest.strip_suffix("-bin.zip")
+                .or_else(|| rest.strip_suffix("-all.zip"))
+        })
+        .map(str::to_string);
+    (version, host)
+}
+
+/// The names of proxy and repository settings in a `gradle.properties`, never their values.
+pub(crate) fn gradle_setting_names(properties: &str) -> Vec<String> {
+    properties
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with('#') || line.starts_with('!') {
+                return None;
+            }
+            let key = line.split(['=', ':']).next()?.trim();
+            let lower = key.to_ascii_lowercase();
+            let relevant = [
+                "proxy",
+                "repo",
+                "url",
+                "nexus",
+                "artifactory",
+                "maven",
+                "credential",
+            ]
+            .iter()
+            .any(|word| lower.contains(word));
+            (relevant && !key.is_empty()).then(|| key.to_string())
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +348,45 @@ pub(crate) fn verdict(facts: &Facts) -> Verdict {
                           reach or log in to, so check VPN and credentials, or the Java version \
                           the build needs), then click Try Again in the Call Hierarchy panel."
                         .into(),
+                };
+            }
+            if loaded_nothing
+                && let Some(gradle) = facts.gradle.as_ref().filter(|gradle| !gradle.downloaded)
+            {
+                let version = gradle.version.as_deref().unwrap_or("the wrapper's version");
+                let host = gradle.host.as_deref().unwrap_or("its download host");
+                let folder = if gradle.folder.is_empty() {
+                    "the project's root".to_string()
+                } else {
+                    format!("`{}`", gradle.folder)
+                };
+                return if gradle.host_resolves == Some(false) {
+                    Verdict {
+                        title: format!("{language} can't download the project's Gradle"),
+                        why: format!(
+                            "The build needs Gradle {version} from {host}. It isn't downloaded \
+                             on this Mac, and {host} doesn't resolve, so {name} can't start Gradle \
+                             to read the build."
+                        ),
+                        fix: format!(
+                            "Connect to the network or VPN that reaches {host}, then click Try \
+                             Again in the Call Hierarchy panel."
+                        ),
+                    }
+                } else {
+                    Verdict {
+                        title: "The project's Gradle isn't downloaded yet".into(),
+                        why: format!(
+                            "The build needs Gradle {version} from {host}, and it isn't in this \
+                             Mac's Gradle downloads. {name} has to fetch it before it can read \
+                             the build, and its log shows no progress."
+                        ),
+                        fix: format!(
+                            "In a terminal, run `./gradlew --version` in {folder}: it downloads \
+                             Gradle with your own settings. Then click Try Again in the Call \
+                             Hierarchy panel."
+                        ),
+                    }
                 };
             }
             if log.import_finished && loaded_nothing {
@@ -500,6 +614,48 @@ pub(crate) fn report(facts: &Facts, verdict: &Verdict, photon_version: &str) -> 
             ));
         }
     }
+    if let Some(gradle) = &facts.gradle {
+        let mut wrapper = gradle
+            .version
+            .clone()
+            .unwrap_or_else(|| "unknown version".into());
+        if let Some(host) = &gradle.host {
+            wrapper.push_str(&format!(" from {host}"));
+        }
+        if !gradle.folder.is_empty() {
+            wrapper.push_str(&format!(", in `{}`", gradle.folder));
+        }
+        rows.push(("Gradle wrapper".into(), wrapper));
+        rows.push((
+            "Gradle downloaded".into(),
+            if gradle.downloaded { "yes" } else { "no" }.into(),
+        ));
+        if let Some(resolves) = gradle.host_resolves {
+            rows.push((
+                "Download host resolves".into(),
+                if resolves { "yes" } else { "no" }.into(),
+            ));
+        }
+        rows.push((
+            "Gradle settings in ~/.gradle/gradle.properties".into(),
+            if gradle.settings.is_empty() {
+                "none about proxies or repositories".into()
+            } else {
+                gradle.settings.join(", ")
+            },
+        ));
+    }
+    if !facts.java_versions.is_empty() {
+        rows.push((
+            "Java versions installed".into(),
+            facts
+                .java_versions
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
     rows.push((
         "Build files above this file".into(),
         if facts.build_files.is_empty() {
@@ -655,6 +811,8 @@ async fn gather(
             photon_found: Probe::TimedOut,
             build_error: None,
             build_files: build_files_above(project, buffer_ref, cx),
+            gradle: None,
+            java_versions: Vec::new(),
         };
         let abs_path = buffer_ref
             .file()
@@ -681,6 +839,44 @@ async fn gather(
         });
 
     let fs = cx.update(|_, cx| project.read(cx).fs().clone())?;
+    let wrapper = cx.update(|_, cx| gradle_wrapper_above(project, buffer.read(cx), cx))?;
+    if let Some((folder, wrapper_path)) = wrapper {
+        // The Gradle home the server was told to use, if any, before the usual places.
+        let configured_home = cx.update(|_, cx| {
+            let name = facts.server.as_ref()?.name.clone();
+            <project::project_settings::ProjectSettings as settings::Settings>::get_global(cx)
+                .lsp
+                .get(&language::LanguageServerName(name.into()))?
+                .settings
+                .as_ref()?
+                .pointer("/java/import/gradle/user/home")?
+                .as_str()
+                .map(
+                    |home| match (home.strip_prefix("~/"), std::env::var_os("HOME")) {
+                        (Some(rest), Some(user)) => std::path::Path::new(&user).join(rest),
+                        _ => std::path::PathBuf::from(home),
+                    },
+                )
+        })?;
+        facts.gradle =
+            Some(gradle_facts(folder, &wrapper_path, configured_home, fs.as_ref(), cx).await);
+    }
+    // Photon's Java setup is installed with the app; without it (as in tests) there's no scan.
+    let java_scan = cx.update(|_, cx| {
+        cx.has_global::<photon_navigation::JavaSetup>()
+            .then(|| photon_navigation::real_detect()(project, cx))
+    })?;
+    if let Some(java_scan) = java_scan {
+        let mut java_versions: Vec<u32> = java_scan
+            .await
+            .installs
+            .iter()
+            .map(|install| install.major)
+            .collect();
+        java_versions.sort_unstable();
+        java_versions.dedup();
+        facts.java_versions = java_versions;
+    }
     let log_path = facts
         .server
         .as_ref()
@@ -793,6 +989,105 @@ async fn gather(
         server_facts.modules = Some(modules);
     }
     Ok(facts)
+}
+
+/// The nearest `gradle/wrapper/gradle-wrapper.properties` at or above the buffer's folder: the
+/// folder holding it, relative to the project, and its absolute path.
+fn gradle_wrapper_above(
+    project: &Entity<Project>,
+    buffer: &Buffer,
+    cx: &gpui::App,
+) -> Option<(String, std::path::PathBuf)> {
+    let file = buffer.file()?;
+    let worktree = project.read(cx).worktree_for_id(file.worktree_id(cx), cx)?;
+    let worktree = worktree.read(cx);
+    let wrapper =
+        util::rel_path::RelPath::from_unix_str("gradle/wrapper/gradle-wrapper.properties").ok()?;
+    let mut folder = file.path().parent();
+    while let Some(dir) = folder {
+        let path = dir.join(wrapper);
+        if worktree.entry_for_path(&path).is_some() {
+            return Some((
+                dir.as_unix_str().to_string(),
+                worktree.abs_path().join(path.as_std_path()),
+            ));
+        }
+        folder = dir.parent();
+    }
+    None
+}
+
+/// Reads the wrapper, then looks in the Gradle user home for its Gradle and for proxy and
+/// repository settings. Only when that Gradle isn't there does it check that the download host's
+/// name resolves; nothing is downloaded or sent.
+async fn gradle_facts(
+    folder: String,
+    wrapper_path: &std::path::Path,
+    configured_home: Option<std::path::PathBuf>,
+    fs: &dyn fs::Fs,
+    cx: &mut AsyncWindowContext,
+) -> GradleFacts {
+    let (version, host) = fs
+        .load(wrapper_path)
+        .await
+        .map(|text| parse_wrapper(&text))
+        .unwrap_or_default();
+    let gradle_home = configured_home
+        .or_else(|| std::env::var_os("GRADLE_USER_HOME").map(std::path::PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".gradle"))
+        });
+    let mut downloaded = false;
+    let mut settings = Vec::new();
+    if let Some(gradle_home) = &gradle_home {
+        if let Some(version) = &version {
+            for kind in ["bin", "all"] {
+                let dists = gradle_home.join(format!("wrapper/dists/gradle-{version}-{kind}"));
+                if let Ok(mut entries) = fs.read_dir(&dists).await {
+                    use futures::StreamExt as _;
+                    while let Some(Ok(entry)) = entries.next().await {
+                        if fs.is_dir(&entry.join(format!("gradle-{version}"))).await {
+                            downloaded = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(text) = fs.load(&gradle_home.join("gradle.properties")).await {
+            settings = gradle_setting_names(&text);
+        }
+    }
+    let host_resolves = match (&host, downloaded) {
+        (Some(host), false) => Some(resolves(host.clone(), cx).await),
+        _ => None,
+    };
+    GradleFacts {
+        folder,
+        version,
+        host,
+        downloaded,
+        host_resolves,
+        settings,
+    }
+}
+
+/// Whether `host` has an address, giving up after a few seconds as "no".
+async fn resolves(host: String, cx: &mut AsyncWindowContext) -> bool {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    // Name lookup blocks, so it runs on its own thread rather than an executor's.
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs as _;
+        let found = (host.as_str(), 443)
+            .to_socket_addrs()
+            .map(|mut addresses| addresses.next().is_some())
+            .unwrap_or(false);
+        sender.send(found).ok();
+    });
+    let timeout = cx.background_executor().timer(Duration::from_secs(5));
+    match futures::future::select(receiver, timeout).await {
+        futures::future::Either::Left((Ok(found), _)) => found,
+        _ => false,
+    }
 }
 
 /// What the server reports working on, like "Importing Gradle project(s) 40%".
@@ -944,7 +1239,7 @@ org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve
         assert_eq!(
             log.problems,
             [
-                                "Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized (caused by org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve)",
+                "Could not resolve com.coupang:cls-commons:4.2.0. Received status code 401 from server: Unauthorized (caused by org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve)",
                 "Synchronization problems: 1"
             ]
         );
@@ -954,6 +1249,89 @@ org.gradle.internal.resolve.ModuleVersionResolveException: Could not resolve
         assert_eq!(imported.projects_imported, 3);
         assert!(!imported.import_finished);
         assert!(imported.problems.is_empty());
+    }
+
+    #[test]
+    fn reads_which_gradle_the_wrapper_wants_and_from_where() {
+        assert_eq!(
+            parse_wrapper(
+                "distributionBase=GRADLE_USER_HOME\ndistributionUrl=https\\://nexus.example.com/gradle/gradle-8.7-bin.zip\n"
+            ),
+            (
+                Some("8.7".to_string()),
+                Some("nexus.example.com".to_string())
+            )
+        );
+        assert_eq!(
+            parse_wrapper(
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10.1-all.zip"
+            ),
+            (
+                Some("8.10.1".to_string()),
+                Some("services.gradle.org".to_string())
+            )
+        );
+        assert_eq!(parse_wrapper("# nothing here"), (None, None));
+        assert_eq!(
+            gradle_setting_names(
+                "systemProp.https.proxyHost=proxy.corp\nsystemProp.https.proxyPassword=secret\norg.gradle.jvmargs=-Xmx2g\nnexusUrl=https://nexus\n# comment\n"
+            ),
+            [
+                "systemProp.https.proxyHost",
+                "systemProp.https.proxyPassword",
+                "nexusUrl"
+            ]
+        );
+    }
+
+    #[test]
+    fn says_when_java_cant_get_the_projects_gradle() {
+        let mut server = java_server();
+        server.modules = Some(Vec::new());
+        server.outside_modules = Some(true);
+        // jdtls says nothing at all: no progress, no error.
+        server.log = Some(JdtlsLog {
+            import_finished: true,
+            ..JdtlsLog::default()
+        });
+        let mut facts = facts(Some(server));
+        facts.build_files = vec!["coushipper/build.gradle".into()];
+        facts.gradle = Some(GradleFacts {
+            folder: "coushipper".into(),
+            version: Some("8.7".into()),
+            host: Some("nexus.example.com".into()),
+            downloaded: false,
+            host_resolves: Some(false),
+            settings: vec!["systemProp.https.proxyHost".into()],
+        });
+        let outcome = verdict(&facts);
+        assert_eq!(outcome.title, "Java can't download the project's Gradle");
+        assert!(outcome.why.contains("nexus.example.com"), "{}", outcome.why);
+        assert!(outcome.why.contains("8.7"), "{}", outcome.why);
+
+        let gradle = facts.gradle.as_mut().expect("gradle");
+        gradle.host_resolves = Some(true);
+        let outcome = verdict(&facts);
+        assert_eq!(outcome.title, "The project's Gradle isn't downloaded yet");
+        assert!(
+            outcome.fix.contains("./gradlew --version"),
+            "{}",
+            outcome.fix
+        );
+        assert!(outcome.fix.contains("coushipper"), "{}", outcome.fix);
+
+        // Downloaded, and still nothing: back to the stale workspace.
+        facts.gradle.as_mut().expect("gradle").downloaded = true;
+        assert_eq!(verdict(&facts).title, "Java didn't import the build");
+
+        let text = report(&facts, &verdict(&facts), "0.1.21-alpha.1");
+        for expected in [
+            "| Gradle wrapper | 8.7 from nexus.example.com, in `coushipper` |",
+            "| Gradle downloaded | yes |",
+            "| Gradle settings in ~/.gradle/gradle.properties | systemProp.https.proxyHost |",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 
     #[test]
@@ -1062,6 +1440,8 @@ Caused by: java.net.UnknownHostException: nexus.example
             photon_found: Probe::Answered(0),
             build_error: None,
             build_files: Vec::new(),
+            gradle: None,
+            java_versions: Vec::new(),
         }
     }
 
